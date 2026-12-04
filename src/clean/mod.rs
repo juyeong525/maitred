@@ -17,6 +17,18 @@ pub struct Args {
     /// 미리보기 대신 대상을 실제로 지운다
     #[arg(long)]
     delete: bool,
+    /// git에서 해제된 워크트리를 찾을 폴더 (여러 번 지정 가능)
+    #[arg(long, value_name = "DIR", value_parser = existing_dir)]
+    root: Vec<PathBuf>,
+}
+
+fn existing_dir(arg: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(arg);
+    if path.is_dir() {
+        Ok(path)
+    } else {
+        Err("폴더가 아닙니다".to_string())
+    }
 }
 
 struct Target {
@@ -71,6 +83,7 @@ pub fn run(args: Args) -> ExitCode {
     };
     let mut findings = Findings::default();
     derived_data::scan(&home, &mut findings);
+    worktree::scan(&args.root, &mut findings);
     report(&findings);
     if args.delete {
         delete(&findings.targets)

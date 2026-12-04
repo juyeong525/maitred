@@ -129,6 +129,14 @@ fn run(command: &mut Command) -> (Option<i32>, String) {
     (out.status.code(), stdout)
 }
 
+fn put(dir: &Path, files: &[&str]) {
+    for file in files {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "content").unwrap();
+    }
+}
+
 fn gitdir(worktree: &Path) -> PathBuf {
     let link = fs::read_to_string(worktree.join(".git")).unwrap();
     PathBuf::from(link.trim_end().strip_prefix("gitdir: ").unwrap())
@@ -328,4 +336,61 @@ fn without_git_only_missing_folders_are_removed() {
     assert_eq!(code, Some(0));
     assert!(live.exists());
     assert!(!gone.exists());
+}
+
+#[test]
+fn root_removes_build_caches_of_unregistered_worktrees_only() {
+    let sb = Sandbox::new("root_removes_build_caches_of_unregistered_worktrees_only");
+    let main = sb.repo("ws/main");
+    let live = sb.worktree(&main, "ws/live");
+    let gone = sb.worktree(&main, "ws/gone");
+    fs::remove_dir_all(gitdir(&gone)).unwrap();
+    let nested = sb.worktree(&main, "ws/gone/.claude/worktrees/nested");
+    let residue = sb.path("ws/residue");
+    put(
+        &gone,
+        &[
+            "package.json",
+            "node_modules/pkg/index.js",
+            "app/build.gradle",
+            "app/build/out.bin",
+            "Podfile",
+            "Pods/Lib/lib.m",
+            "tools/build/run.js",
+            "src/main.swift",
+        ],
+    );
+    for dir in [&main, &live, &nested, &residue] {
+        put(dir, &["package.json", "node_modules/pkg/index.js"]);
+    }
+
+    let (code, _) = run(sb.clean().arg("--delete").arg("--root").arg(sb.path("ws")));
+
+    assert_eq!(code, Some(0));
+    for removed in ["node_modules", "app/build", "Pods"] {
+        assert!(!gone.join(removed).exists(), "{removed} was kept");
+    }
+    let kept = [
+        gone.join("package.json"),
+        gone.join("app/build.gradle"),
+        gone.join("Podfile"),
+        gone.join("tools/build/run.js"),
+        gone.join("src/main.swift"),
+        main.join("node_modules/pkg/index.js"),
+        live.join("node_modules/pkg/index.js"),
+        nested.join("node_modules/pkg/index.js"),
+        residue.join("node_modules/pkg/index.js"),
+    ];
+    for path in kept {
+        assert!(path.exists(), "{} was deleted", path.display());
+    }
+}
+
+#[test]
+fn missing_root_is_a_usage_error() {
+    let sb = Sandbox::new("missing_root_is_a_usage_error");
+
+    let (code, _) = run(sb.clean().arg("--root").arg(sb.path("no-such-dir")));
+
+    assert_eq!(code, Some(2));
 }
