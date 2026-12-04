@@ -1,5 +1,6 @@
 mod derived_data;
 mod disk;
+mod shared;
 mod worktree;
 
 use std::collections::BTreeMap;
@@ -11,6 +12,7 @@ use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -20,6 +22,9 @@ pub struct Args {
     /// git에서 해제된 워크트리를 찾을 폴더 (여러 번 지정 가능)
     #[arg(long, value_name = "DIR", value_parser = existing_dir)]
     root: Vec<PathBuf>,
+    /// 공유 캐시 크기 상한, 예: gradle=10G (여러 번 지정 가능)
+    #[arg(long, value_name = "NAME=SIZE", value_parser = shared::parse_cap)]
+    cap: Vec<shared::Cap>,
 }
 
 fn existing_dir(arg: &str) -> Result<PathBuf, String> {
@@ -38,8 +43,16 @@ struct Target {
 }
 
 enum Reason {
-    WorktreeMissing { workspace: PathBuf },
-    Unregistered { worktree: PathBuf },
+    WorktreeMissing {
+        workspace: PathBuf,
+    },
+    Unregistered {
+        worktree: PathBuf,
+    },
+    OverCap {
+        cache: &'static str,
+        last_used: SystemTime,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,14 +67,15 @@ enum Skip {
 struct Findings {
     targets: Vec<Target>,
     skipped: BTreeMap<Skip, usize>,
+    shared: Vec<shared::SharedUsage>,
 }
 
 impl Findings {
     fn target(&mut self, path: PathBuf, reason: Reason) {
-        match disk::size(&path) {
-            Ok(bytes) => self.targets.push(Target {
+        match disk::usage(&path) {
+            Ok(usage) => self.targets.push(Target {
                 path,
-                bytes,
+                bytes: usage.bytes,
                 reason,
             }),
             Err(_) => self.skip(Skip::Io),
@@ -84,6 +98,7 @@ pub fn run(args: Args) -> ExitCode {
     let mut findings = Findings::default();
     derived_data::scan(&home, &mut findings);
     worktree::scan(&args.root, &mut findings);
+    shared::scan(&home, &args.cap, &mut findings);
     report(&findings);
     if args.delete {
         delete(&findings.targets)
@@ -114,6 +129,15 @@ fn report(findings: &Findings) {
             target.reason
         );
     }
+    println!("공유 캐시 (현재 / 상한)");
+    for cache in &findings.shared {
+        println!(
+            "  {:<8} {} / {}",
+            cache.name,
+            disk::human(cache.bytes),
+            disk::human(cache.cap)
+        );
+    }
     if !findings.skipped.is_empty() {
         let counts: Vec<String> = findings
             .skipped
@@ -129,7 +153,12 @@ fn delete(targets: &[Target]) -> ExitCode {
     let mut freed = 0;
     let mut failed = false;
     for target in targets {
-        match fs::remove_dir_all(&target.path) {
+        let removed = match fs::symlink_metadata(&target.path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&target.path),
+            Ok(_) => fs::remove_file(&target.path),
+            Err(err) => Err(err),
+        };
+        match removed {
             Err(err) if err.kind() != ErrorKind::NotFound => {
                 eprintln!(
                     "maitred clean: {} 지우지 못했습니다: {err}",
@@ -167,6 +196,12 @@ impl fmt::Display for Reason {
             }
             Reason::Unregistered { worktree } => {
                 write!(f, "git에서 해제됨: {}", worktree.display())
+            }
+            Reason::OverCap { cache, last_used } => {
+                let days = SystemTime::now()
+                    .duration_since(*last_used)
+                    .map_or(0, |age| age.as_secs() / 86_400);
+                write!(f, "{cache} 상한 초과, {days}일 전 사용")
             }
         }
     }

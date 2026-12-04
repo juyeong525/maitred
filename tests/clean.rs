@@ -1,8 +1,9 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, FileTimes};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 struct Sandbox {
     root: PathBuf,
@@ -393,4 +394,102 @@ fn missing_root_is_a_usage_error() {
     let (code, _) = run(sb.clean().arg("--root").arg(sb.path("no-such-dir")));
 
     assert_eq!(code, Some(2));
+}
+
+fn mebibyte(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, vec![7u8; 1 << 20]).unwrap();
+}
+
+fn backdate(path: &Path) {
+    let past = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(FileTimes::new().set_accessed(past).set_modified(past))
+        .unwrap();
+}
+
+#[test]
+fn over_cap_drops_least_recently_used_unit() {
+    let sb = Sandbox::new("over_cap_drops_least_recently_used_unit");
+    let old = sb.home.join(".gradle/caches/old");
+    let new = sb.home.join(".gradle/caches/new");
+    mebibyte(&old.join("blob"));
+    mebibyte(&new.join("blob"));
+    backdate(&old.join("blob"));
+
+    let (default_code, default_stdout) = run(&mut sb.clean());
+    let (capped_code, capped_stdout) = run(sb.clean().args(["--cap", "gradle=1536K"]));
+    let (delete_code, _) = run(sb.clean().args(["--cap", "gradle=1536K", "--delete"]));
+
+    assert_eq!(default_code, Some(0));
+    assert!(!default_stdout.contains(text(&old)), "{default_stdout}");
+    assert_eq!(capped_code, Some(0));
+    assert!(capped_stdout.contains(text(&old)), "{capped_stdout}");
+    assert!(!capped_stdout.contains(text(&new)), "{capped_stdout}");
+    assert_eq!(delete_code, Some(0));
+    assert!(!old.exists());
+    assert!(new.join("blob").exists());
+}
+
+#[test]
+fn file_units_count_toward_the_cap() {
+    let sb = Sandbox::new("file_units_count_toward_the_cap");
+    let artifacts = sb.home.join("Library/Caches/org.swift.swiftpm/artifacts");
+    let old = artifacts.join("old_xcframework_zip");
+    let new = artifacts.join("new_xcframework_zip");
+    mebibyte(&old);
+    mebibyte(&new);
+    backdate(&old);
+
+    let (code, _) = run(sb.clean().args(["--cap", "swiftpm=1536K", "--delete"]));
+
+    assert_eq!(code, Some(0));
+    assert!(!old.exists());
+    assert!(new.exists());
+}
+
+#[test]
+fn bad_cap_is_a_usage_error() {
+    let sb = Sandbox::new("bad_cap_is_a_usage_error");
+
+    for cap in ["nope=1G", "gradle=abc"] {
+        let (code, _) = run(sb.clean().args(["--cap", cap]));
+        assert_eq!(code, Some(2), "--cap {cap}");
+    }
+}
+
+#[test]
+fn simulators_and_module_cache_are_untouched() {
+    let sb = Sandbox::new("simulators_and_module_cache_are_untouched");
+    let simulator = "Library/Developer/CoreSimulator/Devices/D/data/app.db";
+    let module_cache = "Library/Developer/Xcode/DerivedData/ModuleCache.noindex/Foundation.pcm";
+    let gradle_unit = ".gradle/caches/modules-2";
+    put(
+        &sb.home,
+        &[
+            simulator,
+            module_cache,
+            &format!("{gradle_unit}/files/a.jar"),
+        ],
+    );
+
+    let (code, _) = run(sb.clean().args([
+        "--delete",
+        "--cap",
+        "gradle=1K",
+        "--cap",
+        "swiftpm=1K",
+        "--cap",
+        "tuist=1K",
+        "--cap",
+        "pnpm=1K",
+    ]));
+
+    assert_eq!(code, Some(0));
+    assert!(!sb.home.join(gradle_unit).exists());
+    assert!(sb.home.join(simulator).exists());
+    assert!(sb.home.join(module_cache).exists());
 }
