@@ -1,27 +1,26 @@
-use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use super::disk::{self, Usage};
-use super::{Findings, Reason, Skip, Target};
+use super::disk;
+use super::{Findings, Skip};
 
 const GIB: u64 = 1 << 30;
 
 struct SharedCache {
     name: &'static str,
-    unit_dirs: &'static [&'static str],
+    dirs: &'static [&'static str],
     default_cap: u64,
 }
 
 const CACHES: [SharedCache; 4] = [
     SharedCache {
         name: "gradle",
-        unit_dirs: &[".gradle/caches"],
+        dirs: &[".gradle/caches"],
         default_cap: 10 * GIB,
     },
     SharedCache {
         name: "swiftpm",
-        unit_dirs: &[
+        dirs: &[
             "Library/Caches/org.swift.swiftpm/repositories",
             "Library/Caches/org.swift.swiftpm/artifacts",
         ],
@@ -29,12 +28,12 @@ const CACHES: [SharedCache; 4] = [
     },
     SharedCache {
         name: "tuist",
-        unit_dirs: &[".cache/tuist/Binaries"],
+        dirs: &[".cache/tuist/Binaries"],
         default_cap: 10 * GIB,
     },
     SharedCache {
         name: "pnpm",
-        unit_dirs: &["Library/pnpm/store"],
+        dirs: &["Library/pnpm/store"],
         default_cap: 10 * GIB,
     },
 ];
@@ -49,11 +48,6 @@ pub struct SharedUsage {
     pub name: &'static str,
     pub bytes: u64,
     pub cap: u64,
-}
-
-struct Unit {
-    path: PathBuf,
-    usage: Usage,
 }
 
 pub fn parse_cap(arg: &str) -> Result<Cap, String> {
@@ -93,17 +87,13 @@ pub fn scan(home: &Path, caps: &[Cap], out: &mut Findings) {
             .rev()
             .find(|cap| cap.name == cache.name)
             .map_or(cache.default_cap, |cap| cap.bytes);
-        let units = units(home, cache, out);
-        let bytes = units.iter().map(|unit| unit.usage.bytes).sum();
-        for unit in over_cap(units, cap) {
-            out.targets.push(Target {
-                path: unit.path,
-                bytes: unit.usage.bytes,
-                reason: Reason::OverCap {
-                    cache: cache.name,
-                    last_used: unit.usage.last_used,
-                },
-            });
+        let mut bytes = 0;
+        for dir in cache.dirs {
+            match disk::usage(&home.join(dir)) {
+                Ok(usage) => bytes += usage,
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(_) => out.skip(Skip::Io),
+            }
         }
         out.shared.push(SharedUsage {
             name: cache.name,
@@ -111,53 +101,4 @@ pub fn scan(home: &Path, caps: &[Cap], out: &mut Findings) {
             cap,
         });
     }
-}
-
-fn units(home: &Path, cache: &SharedCache, out: &mut Findings) -> Vec<Unit> {
-    let mut units = Vec::new();
-    for dir in cache.unit_dirs {
-        let entries = match fs::read_dir(home.join(dir)) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(_) => {
-                out.skip(Skip::Io);
-                continue;
-            }
-        };
-        for entry in entries {
-            let unit = entry.and_then(|entry| {
-                if entry.file_type()?.is_symlink() {
-                    return Ok(None);
-                }
-                let path = entry.path();
-                let usage = disk::usage(&path)?;
-                Ok(Some(Unit { path, usage }))
-            });
-            match unit {
-                Ok(Some(unit)) => units.push(unit),
-                Ok(None) => {}
-                Err(_) => out.skip(Skip::Io),
-            }
-        }
-    }
-    units
-}
-
-fn over_cap(mut units: Vec<Unit>, cap: u64) -> Vec<Unit> {
-    units.sort_by(|a, b| {
-        a.usage
-            .last_used
-            .cmp(&b.usage.last_used)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    let mut total: u64 = units.iter().map(|unit| unit.usage.bytes).sum();
-    let mut evicted = Vec::new();
-    for unit in units {
-        if total <= cap {
-            break;
-        }
-        total -= unit.usage.bytes;
-        evicted.push(unit);
-    }
-    evicted
 }

@@ -12,7 +12,6 @@ use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::time::SystemTime;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -22,7 +21,7 @@ pub struct Args {
     /// git에서 해제된 워크트리를 찾을 폴더 (여러 번 지정 가능)
     #[arg(long, value_name = "DIR", value_parser = existing_dir)]
     root: Vec<PathBuf>,
-    /// 공유 캐시 크기 상한, 예: gradle=10G (여러 번 지정 가능)
+    /// 공유 캐시 크기 상한. 넘으면 표시만 하고 지우지 않는다. 예: gradle=10G (여러 번 지정 가능)
     #[arg(long, value_name = "NAME=SIZE", value_parser = shared::parse_cap)]
     cap: Vec<shared::Cap>,
 }
@@ -41,16 +40,8 @@ struct Target {
 }
 
 enum Reason {
-    WorktreeMissing {
-        workspace: PathBuf,
-    },
-    Unregistered {
-        worktree: PathBuf,
-    },
-    OverCap {
-        cache: &'static str,
-        last_used: SystemTime,
-    },
+    WorktreeMissing { workspace: PathBuf },
+    Unregistered { worktree: PathBuf },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,9 +65,9 @@ impl Findings {
             return;
         }
         match disk::usage(&path) {
-            Ok(usage) => self.targets.push(Target {
+            Ok(bytes) => self.targets.push(Target {
                 path,
-                bytes: usage.bytes,
+                bytes,
                 reason,
             }),
             Err(_) => self.skip(Skip::Io),
@@ -132,8 +123,13 @@ fn report(findings: &Findings) {
     }
     println!("공유 캐시 (현재 / 상한)");
     for cache in &findings.shared {
+        let over = if cache.bytes > cache.cap {
+            "  상한 초과"
+        } else {
+            ""
+        };
         println!(
-            "  {:<8} {} / {}",
+            "  {:<8} {} / {}{over}",
             cache.name,
             disk::human(cache.bytes),
             disk::human(cache.cap)
@@ -210,12 +206,6 @@ impl fmt::Display for Reason {
             }
             Reason::Unregistered { worktree } => {
                 write!(f, "git에서 해제됨: {}", worktree.display())
-            }
-            Reason::OverCap { cache, last_used } => {
-                let days = SystemTime::now()
-                    .duration_since(*last_used)
-                    .map_or(0, |age| age.as_secs() / 86_400);
-                write!(f, "{cache} 상한 초과, {days}일 전 사용")
             }
         }
     }
