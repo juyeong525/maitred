@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::Duration;
 
-use crate::memory::{self, Run, SystemMemory, TreeSample};
+use crate::memory::{self, Run, RunError, SystemMemory, TreeSample};
 
 const PREFIX: &str = "maitred measure:";
 const TRACE_HEADER: &str = "ms,processes,footprint,lifetime_max,resident,pressure,available_percent,used,compressed,swap_used";
@@ -64,13 +64,26 @@ fn measure(
         if let Some(trace) = &mut trace {
             trace.row(sample);
         }
-    })
-    .map_err(|err| io::Error::new(err.kind(), format!("{program}: {err}")))?;
-    report(&run);
+    });
     if let Some(trace) = trace {
-        trace.finish()?;
+        trace.finish();
     }
-    Ok(exit_code(run.status))
+    match run {
+        Ok(run) => {
+            report(&run);
+            Ok(exit_code(run.status))
+        }
+        Err(RunError::Spawn(err)) => {
+            eprintln!("{PREFIX} {program}: {err}");
+            let code = if err.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            };
+            Ok(ExitCode::from(code))
+        }
+        Err(RunError::Wait(err)) => Err(io::Error::new(err.kind(), format!("{program}: {err}"))),
+    }
 }
 
 fn report(run: &Run) {
@@ -129,7 +142,7 @@ fn exit_code(status: ExitStatus) -> ExitCode {
 struct Trace {
     path: PathBuf,
     out: BufWriter<File>,
-    error: Option<io::Error>,
+    warned: bool,
 }
 
 impl Trace {
@@ -141,39 +154,51 @@ impl Trace {
         Ok(Self {
             path,
             out,
-            error: None,
+            warned: false,
         })
     }
 
     fn row(&mut self, sample: &TreeSample) {
-        if self.error.is_none() {
-            self.error = self.write_row(sample).err();
-        }
+        let result = self.write_row(sample);
+        self.warn(result);
     }
 
     fn write_row(&mut self, sample: &TreeSample) -> io::Result<()> {
-        let m = SystemMemory::read()?;
+        let system = SystemMemory::read();
+        let columns = match &system {
+            Ok(m) => format!(
+                "{},{},{},{},{}",
+                m.pressure.as_str(),
+                m.available_percent,
+                m.used,
+                m.compressed,
+                m.swap_used,
+            ),
+            Err(_) => ",,,,".to_owned(),
+        };
         writeln!(
             self.out,
-            "{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{columns}",
             sample.elapsed.as_millis(),
             sample.processes.len(),
             sample.footprint(),
             sample.lifetime_max(),
             sample.resident(),
-            m.pressure.as_str(),
-            m.available_percent,
-            m.used,
-            m.compressed,
-            m.swap_used,
-        )
+        )?;
+        system.map(|_| ())
     }
 
-    fn finish(mut self) -> io::Result<()> {
-        let result = match self.error.take() {
-            Some(err) => Err(err),
-            None => self.out.flush(),
-        };
-        result.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", self.path.display())))
+    fn finish(mut self) {
+        let result = self.out.flush();
+        self.warn(result);
+    }
+
+    fn warn(&mut self, result: io::Result<()>) {
+        if let Err(err) = result
+            && !self.warned
+        {
+            self.warned = true;
+            eprintln!("{PREFIX} trace {}: {err}", self.path.display());
+        }
     }
 }

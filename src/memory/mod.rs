@@ -143,13 +143,18 @@ pub struct Run {
     pub leftover: TreeSample,
 }
 
+pub enum RunError {
+    Spawn(io::Error),
+    Wait(io::Error),
+}
+
 pub fn run(
     cmd: &mut Command,
     interval: Duration,
     mut on_sample: impl FnMut(&TreeSample),
-) -> io::Result<Run> {
+) -> Result<Run, RunError> {
     let signals = darwin::Signals::catch();
-    let mut child = cmd.process_group(0).spawn()?;
+    let mut child = cmd.process_group(0).spawn().map_err(RunError::Spawn)?;
     let start = Instant::now();
     let mut tree = ProcessTree::new(child.id());
     let mut samples = 0;
@@ -174,7 +179,7 @@ pub fn run(
             Err(err) => {
                 darwin::kill_group(child.id());
                 let _ = child.wait();
-                return Err(err);
+                return Err(RunError::Wait(err));
             }
         }
     };
