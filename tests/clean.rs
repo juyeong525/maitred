@@ -106,6 +106,14 @@ impl Sandbox {
         fs::write(dir.join("info.plist"), plist(workspace)).unwrap();
         dir
     }
+
+    fn caches(&self, name: &str, checkout: &Path) -> [PathBuf; 2] {
+        put(checkout, &["package.json", "node_modules/pkg/index.js"]);
+        [
+            self.derived_data(name, &workspace(checkout)),
+            checkout.join("node_modules"),
+        ]
+    }
 }
 
 impl Drop for Sandbox {
@@ -156,6 +164,16 @@ fn put(dir: &Path, files: &[&str]) {
 fn gitdir(worktree: &Path) -> PathBuf {
     let link = fs::read_to_string(worktree.join(".git")).unwrap();
     PathBuf::from(link.trim_end().strip_prefix("gitdir: ").unwrap())
+}
+
+fn assert_kept(paths: &[PathBuf], stdout: &str) {
+    for path in paths {
+        assert!(
+            path.exists(),
+            "{} was deleted\nstdout:\n{stdout}",
+            path.display()
+        );
+    }
 }
 
 #[test]
@@ -350,6 +368,75 @@ fn unregistered_checkouts_are_removed() {
             dir.display()
         );
     }
+}
+
+#[test]
+fn submodule_is_kept() {
+    let sb = Sandbox::new("submodule_is_kept");
+    let lib = sb.repo("upstream/lib");
+    let main = sb.repo("projects/main");
+    sb.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "-C",
+        text(&main),
+        "submodule",
+        "add",
+        "-q",
+        text(&lib),
+        "Vendor/Lib",
+    ]);
+    let kept = sb.caches("Submodule", &main.join("Vendor/Lib"));
+
+    let (code, stdout) = run(sb
+        .clean()
+        .arg("--delete")
+        .arg("--root")
+        .arg(main.join("Vendor")));
+
+    assert_eq!(code, Some(0));
+    assert_kept(&kept, &stdout);
+}
+
+#[test]
+fn separate_git_dir_checkout_is_kept() {
+    let sb = Sandbox::new("separate_git_dir_checkout_is_kept");
+    let checkout = sb.path("projects/app");
+    sb.git(&[
+        "init",
+        "-q",
+        "--separate-git-dir",
+        text(&sb.path("app.git")),
+        text(&checkout),
+    ]);
+    let kept = sb.caches("Separate", &checkout);
+
+    let (code, stdout) = run(sb
+        .clean()
+        .arg("--delete")
+        .arg("--root")
+        .arg(sb.path("projects")));
+
+    assert_eq!(code, Some(0));
+    assert_kept(&kept, &stdout);
+}
+
+#[test]
+fn moved_worktree_is_kept() {
+    let sb = Sandbox::new("moved_worktree_is_kept");
+    let main = sb.repo("projects/main");
+    let moved = sb.path("projects/moved");
+    fs::rename(sb.worktree(&main, "projects/moved-from"), &moved).unwrap();
+    let kept = sb.caches("Moved", &moved);
+
+    let (code, stdout) = run(sb
+        .clean()
+        .arg("--delete")
+        .arg("--root")
+        .arg(sb.path("projects")));
+
+    assert_eq!(code, Some(0));
+    assert_kept(&kept, &stdout);
 }
 
 #[test]
