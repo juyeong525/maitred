@@ -2,6 +2,7 @@ use std::ffi::CStr;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
 use libc::c_int;
@@ -129,7 +130,18 @@ pub(super) fn rusage(pid: u32) -> Option<Rusage> {
 }
 
 pub(super) fn child_pids(pid: u32) -> Vec<u32> {
-    let Ok(pid) = c_int::try_from(pid) else {
+    list_pids(libc::proc_listchildpids, pid)
+}
+
+pub(super) fn group_pids(group: u32) -> Vec<u32> {
+    list_pids(libc::proc_listpgrppids, group)
+}
+
+fn list_pids(
+    list: unsafe extern "C" fn(libc::pid_t, *mut libc::c_void, c_int) -> c_int,
+    id: u32,
+) -> Vec<u32> {
+    let Ok(id) = libc::pid_t::try_from(id) else {
         return Vec::new();
     };
     let mut buf: Vec<libc::pid_t> = vec![0; 64];
@@ -137,17 +149,66 @@ pub(super) fn child_pids(pid: u32) -> Vec<u32> {
         let Ok(bytes) = c_int::try_from(buf.len() * size_of::<libc::pid_t>()) else {
             return Vec::new();
         };
-        let count = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
+        let count = unsafe { list(id, buf.as_mut_ptr().cast(), bytes) };
         let Ok(count) = usize::try_from(count) else {
             return Vec::new();
         };
         if count < buf.len() {
             return buf[..count]
                 .iter()
-                .filter_map(|&child| u32::try_from(child).ok())
+                .filter_map(|&pid| u32::try_from(pid).ok())
                 .collect();
         }
         buf.resize(buf.len() * 2, 0);
+    }
+}
+
+const FORWARDED: [c_int; 3] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP];
+
+static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn catch(signal: c_int) {
+    CAUGHT.store(signal, Ordering::Relaxed);
+}
+
+pub(super) struct Signals {
+    previous: Vec<(c_int, libc::sighandler_t)>,
+}
+
+impl Signals {
+    pub(super) fn catch() -> Self {
+        let handler = catch as extern "C" fn(c_int) as libc::sighandler_t;
+        let previous = FORWARDED
+            .into_iter()
+            .map(|signal| {
+                let previous = unsafe { libc::signal(signal, handler) };
+                if previous == libc::SIG_IGN {
+                    unsafe { libc::signal(signal, libc::SIG_IGN) };
+                }
+                (signal, previous)
+            })
+            .collect();
+        Self { previous }
+    }
+
+    pub(super) fn forward(&self, group: u32) {
+        let signal = CAUGHT.swap(0, Ordering::Relaxed);
+        if signal != 0
+            && let Ok(group) = libc::pid_t::try_from(group)
+        {
+            unsafe {
+                libc::kill(-group, signal);
+                libc::kill(-group, libc::SIGCONT);
+            }
+        }
+    }
+}
+
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for &(signal, previous) in &self.previous {
+            unsafe { libc::signal(signal, previous) };
+        }
     }
 }
 

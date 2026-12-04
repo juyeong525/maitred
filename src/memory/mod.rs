@@ -3,6 +3,7 @@ mod darwin;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,20 +72,32 @@ impl TreeSample {
 }
 
 pub struct ProcessTree {
+    group: u32,
     members: HashMap<u32, u64>,
     seen: usize,
 }
 
 impl ProcessTree {
     pub fn new(root: u32) -> Self {
-        let members: HashMap<u32, u64> = darwin::rusage(root)
-            .map(|usage| (root, usage.start))
-            .into_iter()
-            .collect();
-        Self {
-            seen: members.len(),
-            members,
-        }
+        let mut tree = Self {
+            group: root,
+            members: HashMap::new(),
+            seen: 0,
+        };
+        tree.admit(root);
+        tree
+    }
+
+    fn admit(&mut self, pid: u32) -> bool {
+        let Entry::Vacant(slot) = self.members.entry(pid) else {
+            return false;
+        };
+        let Some(usage) = darwin::rusage(pid) else {
+            return false;
+        };
+        slot.insert(usage.start);
+        self.seen += 1;
+        true
     }
 
     pub fn seen(&self) -> usize {
@@ -92,6 +105,9 @@ impl ProcessTree {
     }
 
     pub fn sample(&mut self, elapsed: Duration) -> TreeSample {
+        for pid in darwin::group_pids(self.group) {
+            self.admit(pid);
+        }
         let mut pending: Vec<u32> = self.members.keys().copied().collect();
         let mut processes = Vec::new();
         while let Some(pid) = pending.pop() {
@@ -101,11 +117,7 @@ impl ProcessTree {
                 continue;
             };
             for child in darwin::child_pids(pid) {
-                if let Entry::Vacant(slot) = self.members.entry(child)
-                    && let Some(child_usage) = darwin::rusage(child)
-                {
-                    slot.insert(child_usage.start);
-                    self.seen += 1;
+                if self.admit(child) {
                     pending.push(child);
                 }
             }
@@ -136,7 +148,8 @@ pub fn run(
     interval: Duration,
     mut on_sample: impl FnMut(&TreeSample),
 ) -> io::Result<Run> {
-    let mut child = cmd.spawn()?;
+    let signals = darwin::Signals::catch();
+    let mut child = cmd.process_group(0).spawn()?;
     let start = Instant::now();
     let mut tree = ProcessTree::new(child.id());
     let mut samples = 0;
@@ -154,6 +167,7 @@ pub fn run(
     };
     let status = loop {
         take_sample(&mut tree);
+        signals.forward(child.id());
         if let Some(status) = child.try_wait()? {
             break status;
         }
