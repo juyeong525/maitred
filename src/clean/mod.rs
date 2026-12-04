@@ -1,0 +1,171 @@
+mod derived_data;
+mod disk;
+mod worktree;
+
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// 미리보기 대신 대상을 실제로 지운다
+    #[arg(long)]
+    delete: bool,
+}
+
+struct Target {
+    path: PathBuf,
+    bytes: u64,
+    reason: Reason,
+}
+
+enum Reason {
+    WorktreeMissing { workspace: PathBuf },
+    Unregistered { worktree: PathBuf },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Skip {
+    NoMeta,
+    VolumeNotMounted,
+    GitFailed,
+    Io,
+}
+
+#[derive(Default)]
+struct Findings {
+    targets: Vec<Target>,
+    skipped: BTreeMap<Skip, usize>,
+}
+
+impl Findings {
+    fn target(&mut self, path: PathBuf, reason: Reason) {
+        match disk::size(&path) {
+            Ok(bytes) => self.targets.push(Target {
+                path,
+                bytes,
+                reason,
+            }),
+            Err(_) => self.skip(Skip::Io),
+        }
+    }
+
+    fn skip(&mut self, skip: Skip) {
+        *self.skipped.entry(skip).or_default() += 1;
+    }
+}
+
+pub fn run(args: Args) -> ExitCode {
+    let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+    else {
+        eprintln!("maitred clean: HOME이 설정되지 않았습니다");
+        return ExitCode::FAILURE;
+    };
+    let mut findings = Findings::default();
+    derived_data::scan(&home, &mut findings);
+    report(&findings);
+    if args.delete {
+        delete(&findings.targets)
+    } else {
+        if !findings.targets.is_empty() {
+            println!("지우려면 --delete");
+        }
+        ExitCode::SUCCESS
+    }
+}
+
+fn report(findings: &Findings) {
+    let total: u64 = findings.targets.iter().map(|target| target.bytes).sum();
+    if findings.targets.is_empty() {
+        println!("지울 대상 없음");
+    } else {
+        println!(
+            "지울 대상 {}개 ({})",
+            findings.targets.len(),
+            disk::human(total)
+        );
+    }
+    for target in &findings.targets {
+        println!(
+            "  {:>7}  {}  {}",
+            disk::human(target.bytes),
+            target.path.display(),
+            target.reason
+        );
+    }
+    if !findings.skipped.is_empty() {
+        let counts: Vec<String> = findings
+            .skipped
+            .iter()
+            .map(|(skip, count)| format!("{skip} {count}개"))
+            .collect();
+        println!("건너뜀: {}", counts.join(", "));
+    }
+}
+
+fn delete(targets: &[Target]) -> ExitCode {
+    let mut deleted = 0;
+    let mut freed = 0;
+    let mut failed = false;
+    for target in targets {
+        match fs::remove_dir_all(&target.path) {
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                eprintln!(
+                    "maitred clean: {} 지우지 못했습니다: {err}",
+                    target.path.display()
+                );
+                failed = true;
+            }
+            _ => {
+                deleted += 1;
+                freed += target.bytes;
+            }
+        }
+    }
+    if deleted > 0 {
+        println!("{deleted}개를 지웠습니다 ({})", disk::human(freed));
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn path_line(stdout: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(
+        stdout.strip_suffix(b"\n").unwrap_or(stdout),
+    ))
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Reason::WorktreeMissing { workspace } => {
+                write!(f, "워크트리 없음: {}", workspace.display())
+            }
+            Reason::Unregistered { worktree } => {
+                write!(f, "git에서 해제됨: {}", worktree.display())
+            }
+        }
+    }
+}
+
+impl fmt::Display for Skip {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Skip::NoMeta => "메타 없음",
+            Skip::VolumeNotMounted => "볼륨 미장착",
+            Skip::GitFailed => "git 실패",
+            Skip::Io => "읽기 오류",
+        })
+    }
+}

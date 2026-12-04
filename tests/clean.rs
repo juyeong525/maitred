@@ -1,0 +1,331 @@
+use std::env;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Sandbox {
+    root: PathBuf,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        // CARGO_TARGET_TMPDIR is inside this checkout. A .git file with a dead
+        // gitdir stops git's upward search here, as it would outside any repo.
+        let dead = root.join("no-such-gitdir");
+        fs::write(root.join(".git"), format!("gitdir: {}\n", dead.display())).unwrap();
+        Sandbox { root, home }
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+
+    fn clean(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_maitred"));
+        command
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("PATH", env::var_os("PATH").expect("PATH is not set"))
+            .arg("clean");
+        command
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .env_clear()
+            .env("HOME", &self.root)
+            .env("PATH", env::var_os("PATH").expect("PATH is not set"))
+            .args([
+                "-c",
+                "user.name=maitred",
+                "-c",
+                "user.email=maitred@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repo(&self, relative: &str) -> PathBuf {
+        let main = self.path(relative);
+        self.git(&["init", "-q", text(&main)]);
+        self.git(&[
+            "-C",
+            text(&main),
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        main
+    }
+
+    fn worktree(&self, main: &Path, relative: &str) -> PathBuf {
+        let worktree = self.path(relative);
+        self.git(&[
+            "-C",
+            text(main),
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            text(&worktree),
+        ]);
+        worktree
+    }
+
+    fn derived_data(&self, name: &str, workspace: &Path) -> PathBuf {
+        let dir = self
+            .home
+            .join("Library/Developer/Xcode/DerivedData")
+            .join(name);
+        fs::create_dir_all(dir.join("Build")).unwrap();
+        fs::write(dir.join("Build/App.o"), "object").unwrap();
+        fs::write(dir.join("info.plist"), plist(workspace)).unwrap();
+        dir
+    }
+}
+
+fn plist(workspace: &Path) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>WorkspacePath</key>
+	<string>{}</string>
+</dict>
+</plist>
+"#,
+        workspace.display()
+    )
+}
+
+fn workspace(dir: &Path) -> PathBuf {
+    let workspace = dir.join("App.xcworkspace");
+    fs::create_dir_all(&workspace).unwrap();
+    workspace
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("path is not UTF-8")
+}
+
+fn run(command: &mut Command) -> (Option<i32>, String) {
+    let out = command.output().expect("failed to run maitred");
+    let stdout = String::from_utf8(out.stdout).expect("stdout is not UTF-8");
+    (out.status.code(), stdout)
+}
+
+fn gitdir(worktree: &Path) -> PathBuf {
+    let link = fs::read_to_string(worktree.join(".git")).unwrap();
+    PathBuf::from(link.trim_end().strip_prefix("gitdir: ").unwrap())
+}
+
+#[test]
+fn preview_lists_orphan_and_changes_nothing() {
+    let sb = Sandbox::new("preview_lists_orphan_and_changes_nothing");
+    let orphan = sb.derived_data("Gone", &sb.path("projects/gone/App.xcworkspace"));
+
+    let (code, stdout) = run(&mut sb.clean());
+
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains(text(&orphan)), "stdout:\n{stdout}");
+    assert!(orphan.join("Build/App.o").exists());
+}
+
+#[test]
+fn delete_removes_orphans_and_keeps_the_rest() {
+    let sb = Sandbox::new("delete_removes_orphans_and_keeps_the_rest");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    let detached = sb.worktree(&main, "projects/detached");
+    fs::remove_dir_all(gitdir(&detached)).unwrap();
+
+    let gone = sb.derived_data("Gone", &sb.path("projects/gone/App.xcworkspace"));
+    let detached = sb.derived_data("Detached", &workspace(&detached));
+    let repo = sb.derived_data("Repo", &workspace(&main));
+    let live = sb.derived_data("Live", &workspace(&live));
+    let unmounted = sb.derived_data(
+        "Unmounted",
+        Path::new("/Volumes/maitred-test-not-mounted/App.xcworkspace"),
+    );
+    let no_plist = sb.home.join("Library/Developer/Xcode/DerivedData/NoPlist");
+    fs::create_dir_all(&no_plist).unwrap();
+
+    let (code, _) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert!(!gone.exists());
+    assert!(!detached.exists());
+    for kept in [repo, live, unmounted, no_plist] {
+        assert!(kept.exists(), "{} was deleted", kept.display());
+    }
+}
+
+#[test]
+fn second_delete_finds_nothing() {
+    let sb = Sandbox::new("second_delete_finds_nothing");
+    let orphan = sb.derived_data("Gone", &sb.path("projects/gone/App.xcworkspace"));
+
+    let (first, _) = run(sb.clean().arg("--delete"));
+    let (second, stdout) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(first, Some(0));
+    assert_eq!(second, Some(0));
+    assert!(!orphan.exists());
+    assert!(!stdout.contains(text(&orphan)), "stdout:\n{stdout}");
+}
+
+#[test]
+fn missing_home_is_a_runtime_failure() {
+    let sb = Sandbox::new("missing_home_is_a_runtime_failure");
+
+    let (code, _) = run(sb.clean().env_remove("HOME"));
+
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn verdict_does_not_depend_on_current_directory() {
+    for case in ["outside", "other_repo"] {
+        let sb = Sandbox::new(&format!("verdict_does_not_depend_on_cwd_{case}"));
+        let main = sb.repo("projects/main");
+        let live = sb.worktree(&main, "projects/live");
+        let residue = sb.worktree(&main, "projects/residue");
+        sb.git(&["-C", text(&main), "worktree", "remove", text(&residue)]);
+        let live = sb.derived_data("Live", &workspace(&live));
+        let residue = sb.derived_data("Residue", &workspace(&residue));
+        let cwd = if case == "outside" {
+            let outside = sb.path("outside");
+            fs::create_dir_all(&outside).unwrap();
+            outside
+        } else {
+            let other = sb.repo("other/main");
+            sb.worktree(&other, "other/worktree");
+            other
+        };
+
+        let (code, _) = run(sb.clean().arg("--delete").current_dir(&cwd));
+
+        assert_eq!(code, Some(0), "{case}");
+        assert!(
+            live.exists(),
+            "{case}: live worktree's DerivedData was deleted"
+        );
+        assert!(!residue.exists(), "{case}: residue's DerivedData was kept");
+    }
+}
+
+#[test]
+fn leaked_git_dir_does_not_change_the_verdict() {
+    let sb = Sandbox::new("leaked_git_dir_does_not_change_the_verdict");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    let other = sb.repo("other");
+    let live = sb.derived_data("Live", &workspace(&live));
+
+    let (code, _) = run(sb
+        .clean()
+        .arg("--delete")
+        .env("GIT_DIR", other.join(".git")));
+
+    assert_eq!(code, Some(0));
+    assert!(live.exists());
+}
+
+#[test]
+fn project_in_subfolder_of_live_worktree_is_kept() {
+    let sb = Sandbox::new("project_in_subfolder_of_live_worktree_is_kept");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    let ios = sb.derived_data("Ios", &workspace(&live.join("ios")));
+
+    let (code, _) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert!(ios.exists());
+}
+
+#[test]
+fn workspace_path_through_symlink_is_kept() {
+    let sb = Sandbox::new("workspace_path_through_symlink_is_kept");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    workspace(&live);
+    symlink(sb.path("projects"), sb.path("link")).unwrap();
+    let linked = sb.derived_data("Linked", &sb.path("link/live/App.xcworkspace"));
+
+    let (code, _) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert!(linked.exists());
+}
+
+#[test]
+fn unregistered_checkouts_are_removed() {
+    let sb = Sandbox::new("unregistered_checkouts_are_removed");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+
+    let residue = sb.worktree(&main, "projects/residue");
+    sb.git(&["-C", text(&main), "worktree", "remove", text(&residue)]);
+
+    let gitdir_gone = sb.worktree(&main, "projects/gitdir-gone");
+    fs::remove_dir_all(gitdir(&gitdir_gone)).unwrap();
+
+    let pruned = sb.worktree(&main, "projects/pruned");
+    let away = sb.path("projects/pruned-away");
+    fs::rename(&pruned, &away).unwrap();
+    sb.git(&["-C", text(&main), "worktree", "prune"]);
+    fs::rename(&away, &pruned).unwrap();
+
+    let moved_from = sb.worktree(&main, "projects/moved-from");
+    let moved = sb.path("projects/moved");
+    fs::rename(&moved_from, &moved).unwrap();
+
+    let live = sb.derived_data("Live", &workspace(&live));
+    let removed = [
+        sb.derived_data("Residue", &workspace(&residue)),
+        sb.derived_data("GitdirGone", &workspace(&gitdir_gone)),
+        sb.derived_data("Pruned", &workspace(&pruned)),
+        sb.derived_data("Moved", &workspace(&moved)),
+    ];
+
+    let (code, _) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert!(live.exists());
+    for dir in removed {
+        assert!(!dir.exists(), "{} was kept", dir.display());
+    }
+}
+
+#[test]
+fn without_git_only_missing_folders_are_removed() {
+    let sb = Sandbox::new("without_git_only_missing_folders_are_removed");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    let live = sb.derived_data("Live", &workspace(&live));
+    let gone = sb.derived_data("Gone", &sb.path("projects/gone/App.xcworkspace"));
+    let no_git = sb.path("no-git-bin");
+    fs::create_dir_all(&no_git).unwrap();
+
+    let (code, _) = run(sb.clean().arg("--delete").env("PATH", &no_git));
+
+    assert_eq!(code, Some(0));
+    assert!(live.exists());
+    assert!(!gone.exists());
+}
