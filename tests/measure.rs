@@ -210,8 +210,42 @@ fn exit_status_is_forwarded() {
     assert_eq!(values(&text(out.stderr), SUMMARY, "exit"), ["signal:15"]);
 
     let out = maitred(&["measure", "--", "/nonexistent/maitred-test"]);
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(127));
     assert!(text(out.stderr).starts_with(SUMMARY));
+
+    let dir = std::env::temp_dir();
+    let out = maitred(&["measure", "--", dir.to_str().expect("temp path is UTF-8")]);
+    assert_eq!(out.status.code(), Some(126));
+    assert!(text(out.stderr).starts_with(SUMMARY));
+}
+
+#[test]
+fn trace_failure_warns_once_and_keeps_the_exit_code() {
+    let mut maitred = Command::new(env!("CARGO_BIN_EXE_maitred"))
+        .args([
+            "measure",
+            "--interval-ms",
+            "1",
+            "--trace",
+            "/dev/stdout",
+            "--",
+            "/bin/sh",
+            "-c",
+            "/bin/sleep 0.3",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run maitred");
+    drop(maitred.stdout.take());
+    let out = maitred.wait_with_output().expect("wait for maitred");
+    let stderr = text(out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let warnings = stderr
+        .lines()
+        .filter(|line| line.contains("/dev/stdout"))
+        .count();
+    assert_eq!(warnings, 1, "{stderr}");
 }
 
 #[test]
