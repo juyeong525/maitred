@@ -28,11 +28,9 @@ pub struct Args {
 }
 
 fn existing_dir(arg: &str) -> Result<PathBuf, String> {
-    let path = PathBuf::from(arg);
-    if path.is_dir() {
-        Ok(path)
-    } else {
-        Err("폴더가 아닙니다".to_string())
+    match fs::canonicalize(arg) {
+        Ok(path) if path.is_dir() => Ok(path),
+        _ => Err("폴더가 아닙니다".to_string()),
     }
 }
 
@@ -72,6 +70,9 @@ struct Findings {
 
 impl Findings {
     fn target(&mut self, path: PathBuf, reason: Reason) {
+        if self.targets.iter().any(|target| target.path == path) {
+            return;
+        }
         match disk::usage(&path) {
             Ok(usage) => self.targets.push(Target {
                 path,
@@ -159,16 +160,17 @@ fn delete(targets: &[Target]) -> ExitCode {
             Err(err) => Err(err),
         };
         match removed {
-            Err(err) if err.kind() != ErrorKind::NotFound => {
+            Ok(()) => {
+                deleted += 1;
+                freed += target.bytes;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
                 eprintln!(
                     "maitred clean: {} 지우지 못했습니다: {err}",
                     target.path.display()
                 );
                 failed = true;
-            }
-            _ => {
-                deleted += 1;
-                freed += target.bytes;
             }
         }
     }
