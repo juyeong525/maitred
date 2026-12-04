@@ -590,6 +590,37 @@ fn missing_root_is_a_usage_error() {
     assert_eq!(code, Some(2));
 }
 
+#[test]
+fn overlapping_roots_count_each_target_once() {
+    let sb = Sandbox::new("overlapping_roots_count_each_target_once");
+    let main = sb.repo("ws/main");
+    let gone = sb.worktree(&main, "ws/gone");
+    fs::remove_dir_all(gitdir(&gone)).unwrap();
+    put(&gone, &["package.json", "node_modules/pkg/index.js"]);
+    symlink(sb.path("ws"), sb.path("link")).unwrap();
+    let roots = [sb.path("ws"), sb.path("ws"), sb.path("link"), gone.clone()];
+    let mut preview = sb.clean();
+    let mut delete = sb.clean();
+    delete.arg("--delete");
+    for root in &roots {
+        preview.arg("--root").arg(root);
+        delete.arg("--root").arg(root);
+    }
+
+    let (_, preview) = run(&mut preview);
+    let (code, deleted) = run(&mut delete);
+
+    assert!(preview.starts_with("지울 대상 1개 "), "{preview}");
+    assert_eq!(code, Some(0));
+    assert!(
+        deleted
+            .lines()
+            .any(|line| line.starts_with("1개를 지웠습니다")),
+        "{deleted}"
+    );
+    assert!(!gone.join("node_modules").exists());
+}
+
 fn mebibyte(path: &Path) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, vec![7u8; 1 << 20]).unwrap();
