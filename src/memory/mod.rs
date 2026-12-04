@@ -168,10 +168,15 @@ pub fn run(
     let status = loop {
         take_sample(&mut tree);
         signals.forward(child.id());
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(interval),
+            Err(err) => {
+                darwin::kill_group(child.id());
+                let _ = child.wait();
+                return Err(err);
+            }
         }
-        thread::sleep(interval);
     };
     let elapsed = start.elapsed();
     let leftover = take_sample(&mut tree);

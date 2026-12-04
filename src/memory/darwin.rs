@@ -163,7 +163,7 @@ fn list_pids(
     }
 }
 
-const FORWARDED: [c_int; 3] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP];
+const FORWARDED: [c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::SIGTERM];
 
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
 
@@ -193,13 +193,9 @@ impl Signals {
 
     pub(super) fn forward(&self, group: u32) {
         let signal = CAUGHT.swap(0, Ordering::Relaxed);
-        if signal != 0
-            && let Ok(group) = libc::pid_t::try_from(group)
-        {
-            unsafe {
-                libc::kill(-group, signal);
-                libc::kill(-group, libc::SIGCONT);
-            }
+        if signal != 0 {
+            signal_group(group, signal);
+            signal_group(group, libc::SIGCONT);
         }
     }
 }
@@ -209,6 +205,16 @@ impl Drop for Signals {
         for &(signal, previous) in &self.previous {
             unsafe { libc::signal(signal, previous) };
         }
+    }
+}
+
+pub(super) fn kill_group(group: u32) {
+    signal_group(group, libc::SIGKILL);
+}
+
+fn signal_group(group: u32, signal: c_int) {
+    if let Ok(group) = libc::pid_t::try_from(group) {
+        unsafe { libc::kill(-group, signal) };
     }
 }
 
