@@ -113,6 +113,23 @@ fn orphans_stay_members_and_show_as_leftover() {
 }
 
 #[test]
+fn orphans_whose_parent_exits_between_samples_are_counted() {
+    let out = maitred(&[
+        "measure",
+        "--interval-ms",
+        "300",
+        "--",
+        "/bin/sh",
+        "-c",
+        &format!("({DD} | /bin/sleep 2 &) >/dev/null 2>&1; /bin/sleep 1"),
+    ]);
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = text(out.stderr);
+    let peak = number(&stderr, SUMMARY, "peak_footprint_bytes");
+    assert!(peak >= 64 * MIB, "peak {peak}:\n{stderr}");
+}
+
+#[test]
 fn exit_status_is_forwarded() {
     let out = measure("exit 3", &[]);
     assert_eq!(out.status.code(), Some(3));
