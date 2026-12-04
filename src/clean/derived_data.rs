@@ -49,7 +49,7 @@ fn judge(dir: &Path) -> Result<Option<Reason>, Skip> {
         Err(_) => return Err(Skip::Io),
     }
     match checkout(root) {
-        Checkout::Registered => Ok(None),
+        Checkout::Live => Ok(None),
         Checkout::Unregistered => Ok(Some(Reason::Unregistered {
             worktree: root.to_path_buf(),
         })),

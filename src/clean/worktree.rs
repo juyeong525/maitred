@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
@@ -7,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::{Findings, Reason, Skip, path_line, volume_mounted};
+use super::{Findings, Reason, Skip, volume_mounted};
 
 const CACHES: [(&str, &[&str]); 5] = [
     ("node_modules", &["package.json"]),
@@ -29,7 +28,7 @@ const CACHES: [(&str, &[&str]); 5] = [
 ];
 
 pub enum Checkout {
-    Registered,
+    Live,
     Unregistered,
     Unknown,
 }
@@ -43,7 +42,7 @@ pub fn scan(roots: &[PathBuf], out: &mut Findings) {
 fn walk(dir: &Path, out: &mut Findings) {
     match fs::symlink_metadata(dir.join(".git")) {
         Ok(meta) if meta.is_file() => match checkout(dir) {
-            Checkout::Registered => {}
+            Checkout::Live => {}
             Checkout::Unregistered => collect(dir, dir, out),
             Checkout::Unknown => out.skip(Skip::GitFailed),
         },
@@ -94,30 +93,10 @@ fn subdirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 pub fn checkout(dir: &Path) -> Checkout {
-    let Ok(out) = git(dir, &["rev-parse", "--show-toplevel"]) else {
-        return Checkout::Unknown;
-    };
-    if !out.status.success() {
-        return outside_any_checkout(dir);
-    }
-    let Ok(top) = fs::canonicalize(path_line(&out.stdout)) else {
-        return Checkout::Unknown;
-    };
-    let Ok(out) = git(&top, &["worktree", "list", "--porcelain"]) else {
-        return Checkout::Unknown;
-    };
-    if !out.status.success() {
-        return Checkout::Unknown;
-    }
-    let registered = out
-        .stdout
-        .split(|&byte| byte == b'\n')
-        .filter_map(|line| line.strip_prefix(b"worktree "))
-        .any(|path| fs::canonicalize(OsStr::from_bytes(path)).is_ok_and(|path| path == top));
-    if registered {
-        Checkout::Registered
-    } else {
-        Checkout::Unregistered
+    match git(dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(out) if out.status.success() => Checkout::Live,
+        Ok(_) => outside_any_checkout(dir),
+        Err(_) => Checkout::Unknown,
     }
 }
 

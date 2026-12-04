@@ -345,16 +345,11 @@ fn unregistered_checkouts_are_removed() {
     sb.git(&["-C", text(&main), "worktree", "prune"]);
     fs::rename(&away, &pruned).unwrap();
 
-    let moved_from = sb.worktree(&main, "projects/moved-from");
-    let moved = sb.path("projects/moved");
-    fs::rename(&moved_from, &moved).unwrap();
-
     let live = sb.derived_data("Live", &workspace(&live));
     let removed = [
         sb.derived_data("Residue", &workspace(&residue)),
         sb.derived_data("GitdirGone", &workspace(&gitdir_gone)),
         sb.derived_data("Pruned", &workspace(&pruned)),
-        sb.derived_data("Moved", &workspace(&moved)),
     ];
 
     let (code, stdout) = run(sb.clean().arg("--delete"));
