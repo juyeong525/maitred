@@ -1,10 +1,12 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::worktree::{Checkout, checkout};
-use super::{Findings, Reason, Skip, path_line, volume_mounted};
+use super::{Findings, Reason, Skip, volume_mounted};
 
 pub fn scan(home: &Path, out: &mut Findings) {
     let entries = match fs::read_dir(home.join("Library/Developer/Xcode/DerivedData")) {
@@ -70,6 +72,10 @@ fn workspace_path(plist: &Path) -> Option<PathBuf> {
         .arg(plist)
         .output()
         .ok()?;
-    let path = out.status.success().then(|| path_line(&out.stdout))?;
+    let line = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    let path = out
+        .status
+        .success()
+        .then(|| PathBuf::from(OsStr::from_bytes(line)))?;
     path.is_absolute().then_some(path)
 }

@@ -5,11 +5,9 @@ mod worktree;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -178,12 +176,6 @@ fn delete(targets: &[Target]) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
-}
-
-fn path_line(stdout: &[u8]) -> PathBuf {
-    PathBuf::from(OsStr::from_bytes(
-        stdout.strip_suffix(b"\n").unwrap_or(stdout),
-    ))
 }
 
 fn volume_mounted(path: &Path) -> bool {
