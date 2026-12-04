@@ -7,9 +7,13 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 
 ## 개발
 
-Rust stable(clippy·rustfmt 포함)이 필요하다. Homebrew라면 `brew install rustup`, `$(brew --prefix rustup)/bin`을 `PATH`에 추가, `rustup default stable` 순서로 설치한다.
+Rust stable과 clippy, rustfmt가 필요하다. Homebrew로 설치하려면 아래 순서를 따른다.
 
-PR마다 macOS CI가 아래 네 단계를 돌린다. 올리기 전에 로컬에서도 같은 순서로 확인한다.
+1. `brew install rustup`을 실행한다.
+2. `$(brew --prefix rustup)/bin`을 `PATH`에 추가한다. Homebrew의 rustup은 기본 `PATH`에 연결되지 않는다.
+3. `rustup default stable`을 실행한다.
+
+macOS CI는 PR마다 아래 네 명령을 돌린다. PR을 올리기 전에 로컬에서 같은 순서로 돌린다.
 
 ```sh
 cargo fmt --check
