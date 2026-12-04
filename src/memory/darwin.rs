@@ -49,7 +49,13 @@ fn available_percent(level: u32) -> io::Result<u8> {
         })
 }
 
-fn sysctl<T: Copy>(name: &CStr) -> io::Result<T> {
+trait SysctlValue: Copy {}
+impl SysctlValue for u64 {}
+impl SysctlValue for u32 {}
+impl SysctlValue for c_int {}
+impl SysctlValue for libc::xsw_usage {}
+
+fn sysctl<T: SysctlValue>(name: &CStr) -> io::Result<T> {
     let mut value = MaybeUninit::<T>::uninit();
     let mut len = size_of::<T>();
     // SAFETY: value is writable for len bytes and the kernel writes at most len bytes.
@@ -73,7 +79,6 @@ fn sysctl<T: Copy>(name: &CStr) -> io::Result<T> {
             size_of::<T>()
         )));
     }
-    // SAFETY: the kernel filled all size_of::<T>() bytes of a plain-integer type.
     Ok(unsafe { value.assume_init() })
 }
 
@@ -96,7 +101,6 @@ fn vm_statistics() -> io::Result<libc::vm_statistics64> {
             "host_statistics64: kern_return_t {rc}"
         )));
     }
-    // SAFETY: zeroed() initialized every byte before the kernel overwrote a prefix.
     Ok(unsafe { stats.assume_init() })
 }
 
@@ -115,7 +119,6 @@ pub(super) fn rusage(pid: u32) -> Option<Rusage> {
     if rc != 0 {
         return None;
     }
-    // SAFETY: zeroed() initialized every byte before the kernel filled it.
     let info = unsafe { info.assume_init() };
     (info.ri_proc_exit_abstime == 0).then_some(Rusage {
         start: info.ri_proc_start_abstime,
@@ -134,7 +137,6 @@ pub(super) fn child_pids(pid: u32) -> Vec<u32> {
         let Ok(bytes) = c_int::try_from(buf.len() * size_of::<libc::pid_t>()) else {
             return Vec::new();
         };
-        // SAFETY: buf is writable for `bytes` bytes.
         let count = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
         let Ok(count) = usize::try_from(count) else {
             return Vec::new();
@@ -152,7 +154,6 @@ pub(super) fn child_pids(pid: u32) -> Vec<u32> {
 pub(super) fn name(pid: u32) -> Option<String> {
     let pid = c_int::try_from(pid).ok()?;
     let mut buf = [0u8; 64];
-    // SAFETY: buf is writable for its full length.
     let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if len <= 0 {
         return None;
@@ -163,9 +164,7 @@ pub(super) fn name(pid: u32) -> Option<String> {
 
 pub(super) fn self_cpu_time() -> Duration {
     let mut usage = MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: usage is a writable rusage.
     unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    // SAFETY: zeroed() initialized every byte.
     let usage = unsafe { usage.assume_init() };
     let time = |t: libc::timeval| {
         Duration::from_secs(t.tv_sec.unsigned_abs())

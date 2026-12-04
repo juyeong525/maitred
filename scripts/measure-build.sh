@@ -1,6 +1,4 @@
 #!/bin/sh
-# Usage: scripts/measure-build.sh <out-dir> -- <build command...>
-# Env: MAITRED (default: target/release/maitred), INTERVAL_MS (default: 100)
 set -u
 
 [ $# -ge 3 ] && [ "$2" = "--" ] || { echo "usage: $0 <out-dir> -- <command...>" >&2; exit 2; }
