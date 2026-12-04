@@ -435,6 +435,17 @@ fn moved_worktree_is_kept() {
 }
 
 #[test]
+fn non_git_project_is_kept() {
+    let sb = Sandbox::new("non_git_project_is_kept");
+    let plain = sb.derived_data("Plain", &workspace(&sb.path("projects/plain")));
+
+    let (code, stdout) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert_kept(&[plain], &stdout);
+}
+
+#[test]
 fn verdict_does_not_depend_on_git_error_wording() {
     let sb = Sandbox::new("verdict_does_not_depend_on_git_error_wording");
     let main = sb.repo("projects/main");
