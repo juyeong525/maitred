@@ -431,6 +431,28 @@ fn moved_worktree_is_kept() {
 }
 
 #[test]
+fn swift_package_is_judged_by_its_own_folder() {
+    let sb = Sandbox::new("swift_package_is_judged_by_its_own_folder");
+    let package = sb.repo("git/MyPkg");
+    put(&package, &["Package.swift"]);
+    let main = sb.repo("projects/main");
+    let detached = sb.worktree(&main, "projects/detached");
+    fs::remove_dir_all(gitdir(&detached)).unwrap();
+    let nested = sb.worktree(&package, "projects/detached/.claude/worktrees/pkg");
+    let kept = [
+        sb.derived_data("MyPkg", &package),
+        sb.derived_data("Nested", &nested),
+    ];
+    let gone = sb.derived_data("Gone", &sb.path("git/GonePkg"));
+
+    let (code, stdout) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert_kept(&kept, &stdout);
+    assert!(!gone.exists(), "stdout:\n{stdout}");
+}
+
+#[test]
 fn non_git_project_is_kept() {
     let sb = Sandbox::new("non_git_project_is_kept");
     let plain = sb.derived_data("Plain", &workspace(&sb.path("projects/plain")));
