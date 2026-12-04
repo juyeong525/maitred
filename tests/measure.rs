@@ -1,4 +1,6 @@
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn maitred(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_maitred"))
@@ -127,6 +129,74 @@ fn orphans_whose_parent_exits_between_samples_are_counted() {
     let stderr = text(out.stderr);
     let peak = number(&stderr, SUMMARY, "peak_footprint_bytes");
     assert!(peak >= 64 * MIB, "peak {peak}:\n{stderr}");
+}
+
+fn eventually(mut check: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn kill(signal: &str, pid: &str) -> bool {
+    Command::new("/bin/kill")
+        .args([signal, pid])
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to run kill")
+        .success()
+}
+
+#[test]
+fn terminating_maitred_ends_the_command_and_keeps_the_report() {
+    let dir = std::env::temp_dir().join(format!("maitred-term-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let trace = dir.join("trace.csv");
+    let pid_file = dir.join("pid");
+    let maitred = Command::new(env!("CARGO_BIN_EXE_maitred"))
+        .args([
+            "measure",
+            "--interval-ms",
+            "20",
+            "--trace",
+            trace.to_str().expect("temp path is UTF-8"),
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!(
+                "exec >/dev/null 2>&1; /bin/sleep 30 & echo $! > {}; wait",
+                pid_file.display()
+            ),
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run maitred");
+    let mut sleep = String::new();
+    assert!(eventually(|| {
+        sleep = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        sleep.ends_with('\n')
+    }));
+    let sleep = sleep.trim();
+
+    assert!(kill("-TERM", &maitred.id().to_string()));
+    let out = maitred.wait_with_output().expect("wait for maitred");
+    let sleep_ended = eventually(|| !kill("-0", sleep));
+    if !sleep_ended {
+        kill("-KILL", sleep);
+    }
+    let csv = std::fs::read_to_string(&trace).expect("trace file");
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+
+    assert!(sleep_ended, "command outlived maitred");
+    assert_eq!(out.status.code(), Some(143));
+    let stderr = text(out.stderr);
+    assert_eq!(values(&stderr, SUMMARY, "exit"), ["signal:15"], "{stderr}");
+    let rows = csv.lines().skip(1).count() as u64;
+    assert_eq!(rows, number(&stderr, SUMMARY, "samples"), "{csv}");
 }
 
 #[test]
