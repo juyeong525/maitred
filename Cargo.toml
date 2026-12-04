@@ -6,3 +6,4 @@ description = "맥에 자리(메모리)가 있을 때만 빌드를 들여보내�
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
