@@ -1,0 +1,8 @@
+[package]
+name = "maitred"
+version = "0.1.0"
+edition = "2024"
+description = "맥에 자리(메모리)가 있을 때만 빌드를 들여보내는 메모리 인식 큐"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
