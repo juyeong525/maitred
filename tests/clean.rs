@@ -254,10 +254,10 @@ fn verdict_does_not_depend_on_current_directory() {
         let sb = Sandbox::new(&format!("verdict_does_not_depend_on_cwd_{case}"));
         let main = sb.repo("projects/main");
         let live = sb.worktree(&main, "projects/live");
-        let residue = sb.worktree(&main, "projects/residue");
-        sb.git(&["-C", text(&main), "worktree", "remove", text(&residue)]);
+        let detached = sb.worktree(&main, "projects/detached");
+        fs::remove_dir_all(gitdir(&detached)).unwrap();
         let live = sb.derived_data("Live", &workspace(&live));
-        let residue = sb.derived_data("Residue", &workspace(&residue));
+        let detached = sb.derived_data("Detached", &workspace(&detached));
         let cwd = if case == "outside" {
             let outside = sb.path("outside");
             fs::create_dir_all(&outside).unwrap();
@@ -276,8 +276,8 @@ fn verdict_does_not_depend_on_current_directory() {
             "{case}: live worktree's DerivedData was deleted"
         );
         assert!(
-            !residue.exists(),
-            "{case}: residue's DerivedData was kept\nstdout:\n{stdout}"
+            !detached.exists(),
+            "{case}: detached worktree's DerivedData was kept\nstdout:\n{stdout}"
         );
     }
 }
@@ -333,9 +333,6 @@ fn unregistered_checkouts_are_removed() {
     let main = sb.repo("projects/main");
     let live = sb.worktree(&main, "projects/live");
 
-    let residue = sb.worktree(&main, "projects/residue");
-    sb.git(&["-C", text(&main), "worktree", "remove", text(&residue)]);
-
     let gitdir_gone = sb.worktree(&main, "projects/gitdir-gone");
     fs::remove_dir_all(gitdir(&gitdir_gone)).unwrap();
 
@@ -347,7 +344,6 @@ fn unregistered_checkouts_are_removed() {
 
     let live = sb.derived_data("Live", &workspace(&live));
     let removed = [
-        sb.derived_data("Residue", &workspace(&residue)),
         sb.derived_data("GitdirGone", &workspace(&gitdir_gone)),
         sb.derived_data("Pruned", &workspace(&pruned)),
     ];
@@ -457,12 +453,12 @@ fn verdict_does_not_depend_on_git_error_wording() {
     let corrupt = sb.path("projects/corrupt");
     put(&corrupt, &[".git"]);
 
-    let live = sb.derived_data("Live", &workspace(&live));
-    let corrupt = sb.derived_data("Corrupt", &workspace(&corrupt));
-    let removed = [
+    let kept = [
+        sb.derived_data("Live", &workspace(&live)),
+        sb.derived_data("Corrupt", &workspace(&corrupt)),
         sb.derived_data("Residue", &workspace(&residue)),
-        sb.derived_data("GitdirGone", &workspace(&gitdir_gone)),
     ];
+    let gitdir_gone = sb.derived_data("GitdirGone", &workspace(&gitdir_gone));
     let bin = sb.path("unfamiliar-git");
     put(&bin, &["git"]);
     fs::write(
@@ -475,15 +471,8 @@ fn verdict_does_not_depend_on_git_error_wording() {
     let (code, stdout) = run(sb.clean().arg("--delete").env("PATH", &bin));
 
     assert_eq!(code, Some(0));
-    assert!(live.exists(), "stdout:\n{stdout}");
-    assert!(corrupt.exists(), "stdout:\n{stdout}");
-    for dir in removed {
-        assert!(
-            !dir.exists(),
-            "{} was kept\nstdout:\n{stdout}",
-            dir.display()
-        );
-    }
+    assert_kept(&kept, &stdout);
+    assert!(!gitdir_gone.exists(), "stdout:\n{stdout}");
 }
 
 #[test]

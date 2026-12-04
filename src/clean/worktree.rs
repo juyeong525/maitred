@@ -113,7 +113,7 @@ fn outside_any_checkout(dir: &Path) -> Checkout {
             _ => return Checkout::Unknown,
         }
     }
-    Checkout::Unregistered
+    Checkout::Live
 }
 
 fn gitdir_missing(worktree: &Path) -> bool {
