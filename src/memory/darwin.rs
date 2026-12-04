@@ -167,7 +167,7 @@ const FORWARDED: [c_int; 4] = [libc::SIGINT, libc::SIGQUIT, libc::SIGHUP, libc::
 
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn catch(signal: c_int) {
+extern "C" fn record(signal: c_int) {
     CAUGHT.store(signal, Ordering::Relaxed);
 }
 
@@ -177,7 +177,7 @@ pub(super) struct Signals {
 
 impl Signals {
     pub(super) fn catch() -> Self {
-        let handler = catch as extern "C" fn(c_int) as libc::sighandler_t;
+        let handler = record as extern "C" fn(c_int) as libc::sighandler_t;
         let previous = FORWARDED
             .into_iter()
             .map(|signal| {
