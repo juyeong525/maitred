@@ -687,6 +687,38 @@ fn bad_cap_is_a_usage_error() {
 }
 
 #[test]
+fn shared_caches_over_cap_are_reported_not_deleted() {
+    let sb = Sandbox::new("shared_caches_over_cap_are_reported_not_deleted");
+    let store = sb.home.join("Library/pnpm/store/v3/files/00/blob");
+    let modules = sb.home.join(".gradle/caches/modules-2/files-2.1/a.jar");
+    mebibyte(&store);
+    mebibyte(&modules);
+
+    let (code, stdout) =
+        run(sb
+            .clean()
+            .args(["--delete", "--cap", "gradle=1K", "--cap", "pnpm=1K"]));
+
+    assert_eq!(code, Some(0));
+    assert!(store.exists(), "{stdout}");
+    assert!(modules.exists(), "{stdout}");
+    for cache in ["gradle", "pnpm"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(cache) && line.ends_with("상한 초과")),
+            "{cache} is not reported over cap\n{stdout}"
+        );
+    }
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.trim_start().starts_with("tuist") && !line.contains("상한 초과")),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn simulators_and_module_cache_are_untouched() {
     let sb = Sandbox::new("simulators_and_module_cache_are_untouched");
     let simulator = "Library/Developer/CoreSimulator/Devices/D/data/app.db";
