@@ -2,6 +2,7 @@ use std::ffi::CStr;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use libc::c_int;
 
@@ -97,4 +98,78 @@ fn vm_statistics() -> io::Result<libc::vm_statistics64> {
     }
     // SAFETY: zeroed() initialized every byte before the kernel overwrote a prefix.
     Ok(unsafe { stats.assume_init() })
+}
+
+pub(super) struct Rusage {
+    pub start: u64,
+    pub footprint: u64,
+    pub lifetime_max: u64,
+    pub resident: u64,
+}
+
+pub(super) fn rusage(pid: u32) -> Option<Rusage> {
+    let pid = c_int::try_from(pid).ok()?;
+    let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: info is a writable rusage_info_v4, the layout RUSAGE_INFO_V4 asks the kernel to fill.
+    let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: zeroed() initialized every byte before the kernel filled it.
+    let info = unsafe { info.assume_init() };
+    (info.ri_proc_exit_abstime == 0).then_some(Rusage {
+        start: info.ri_proc_start_abstime,
+        footprint: info.ri_phys_footprint,
+        lifetime_max: info.ri_lifetime_max_phys_footprint,
+        resident: info.ri_resident_size,
+    })
+}
+
+pub(super) fn child_pids(pid: u32) -> Vec<u32> {
+    let Ok(pid) = c_int::try_from(pid) else {
+        return Vec::new();
+    };
+    let mut buf: Vec<libc::pid_t> = vec![0; 64];
+    loop {
+        let Ok(bytes) = c_int::try_from(buf.len() * size_of::<libc::pid_t>()) else {
+            return Vec::new();
+        };
+        // SAFETY: buf is writable for `bytes` bytes.
+        let count = unsafe { libc::proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        if count < buf.len() {
+            return buf[..count]
+                .iter()
+                .filter_map(|&child| u32::try_from(child).ok())
+                .collect();
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+pub(super) fn name(pid: u32) -> Option<String> {
+    let pid = c_int::try_from(pid).ok()?;
+    let mut buf = [0u8; 64];
+    // SAFETY: buf is writable for its full length.
+    let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    let name = CStr::from_bytes_until_nul(&buf).ok()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+pub(super) fn self_cpu_time() -> Duration {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: usage is a writable rusage.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    // SAFETY: zeroed() initialized every byte.
+    let usage = unsafe { usage.assume_init() };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec.unsigned_abs())
+            + Duration::from_micros(t.tv_usec.unsigned_abs().into())
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
 }

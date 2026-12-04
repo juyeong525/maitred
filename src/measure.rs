@@ -1,15 +1,41 @@
-use std::io;
-use std::process::ExitCode;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, ExitStatus};
+use std::time::Duration;
 
-use crate::memory::SystemMemory;
+use crate::memory::{self, Run, SystemMemory, TreeSample};
 
 const PREFIX: &str = "maitred measure:";
+const TRACE_HEADER: &str = "ms,processes,footprint,lifetime_max,resident,pressure,available_percent,used,compressed,swap_used";
 
 #[derive(clap::Args)]
-pub struct Args {}
+pub struct Args {
+    /// 샘플 간격(밀리초)
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
+    interval_ms: u64,
+    /// 샘플마다 CSV 한 줄을 쓸 파일
+    #[arg(long, requires = "cmd")]
+    trace: Option<PathBuf>,
+    /// 측정할 명령. 없으면 시스템 메모리를 한 번 읽는다
+    #[arg(last = true)]
+    cmd: Vec<String>,
+}
 
-pub fn run(_args: Args) -> ExitCode {
-    snapshot().unwrap_or_else(|err| {
+pub fn run(args: Args) -> ExitCode {
+    let result = match args.cmd.split_first() {
+        None => snapshot(),
+        Some((program, rest)) => measure(
+            program,
+            rest,
+            Duration::from_millis(args.interval_ms),
+            args.trace,
+        ),
+    };
+    result.unwrap_or_else(|err| {
         eprintln!("{PREFIX} {err}");
         ExitCode::FAILURE
     })
@@ -25,4 +51,129 @@ fn snapshot() -> io::Result<ExitCode> {
     println!("pressure={}", m.pressure.as_str());
     println!("available_percent={}", m.available_percent);
     Ok(ExitCode::SUCCESS)
+}
+
+fn measure(
+    program: &str,
+    rest: &[String],
+    interval: Duration,
+    trace: Option<PathBuf>,
+) -> io::Result<ExitCode> {
+    let mut trace = trace.map(Trace::create).transpose()?;
+    let run = memory::run(Command::new(program).args(rest), interval, |sample| {
+        if let Some(trace) = &mut trace {
+            trace.row(sample);
+        }
+    })
+    .map_err(|err| io::Error::new(err.kind(), format!("{program}: {err}")))?;
+    report(&run);
+    if let Some(trace) = trace {
+        trace.finish()?;
+    }
+    Ok(exit_code(run.status))
+}
+
+fn report(run: &Run) {
+    eprintln!("{PREFIX} exit={}", describe(run.status));
+    eprintln!("{PREFIX} elapsed_ms={}", run.elapsed.as_millis());
+    eprintln!("{PREFIX} samples={}", run.samples);
+    eprintln!("{PREFIX} seen={}", run.seen);
+    eprintln!("{PREFIX} peak_footprint_bytes={}", run.peak.footprint());
+    eprintln!("{PREFIX} peak_at_ms={}", run.peak.elapsed.as_millis());
+    eprintln!("{PREFIX} peak_upper_bytes={}", run.peak_upper);
+    for (name, (count, bytes)) in groups(&run.peak) {
+        eprintln!("{PREFIX} peak_group={name} count={count} bytes={bytes}");
+    }
+    let mut leftover: Vec<_> = run.leftover.processes.iter().collect();
+    leftover.sort_by_key(|process| Reverse(process.footprint));
+    for process in leftover {
+        eprintln!(
+            "{PREFIX} leftover={} {} {}",
+            process.pid, process.name, process.footprint
+        );
+    }
+    eprintln!(
+        "{PREFIX} self_cpu_ms={}",
+        memory::self_cpu_time().as_millis()
+    );
+}
+
+fn groups(sample: &TreeSample) -> Vec<(&str, (usize, u64))> {
+    let mut groups = BTreeMap::<&str, (usize, u64)>::new();
+    for process in &sample.processes {
+        let group = groups.entry(&process.name).or_default();
+        group.0 += 1;
+        group.1 += process.footprint;
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|(_, (_, bytes))| Reverse(*bytes));
+    groups
+}
+
+fn describe(status: ExitStatus) -> String {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => code.to_string(),
+        (None, Some(signal)) => format!("signal:{signal}"),
+        (None, None) => "unknown".to_owned(),
+    }
+}
+
+fn exit_code(status: ExitStatus) -> ExitCode {
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1);
+    ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+struct Trace {
+    path: PathBuf,
+    out: BufWriter<File>,
+    error: Option<io::Error>,
+}
+
+impl Trace {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        let shown = path.display().to_string();
+        let context = |err: io::Error| io::Error::new(err.kind(), format!("{shown}: {err}"));
+        let mut out = BufWriter::new(File::create(&path).map_err(context)?);
+        writeln!(out, "{TRACE_HEADER}").map_err(context)?;
+        Ok(Self {
+            path,
+            out,
+            error: None,
+        })
+    }
+
+    fn row(&mut self, sample: &TreeSample) {
+        if self.error.is_none() {
+            self.error = self.write_row(sample).err();
+        }
+    }
+
+    fn write_row(&mut self, sample: &TreeSample) -> io::Result<()> {
+        let m = SystemMemory::read()?;
+        writeln!(
+            self.out,
+            "{},{},{},{},{},{},{},{},{},{}",
+            sample.elapsed.as_millis(),
+            sample.processes.len(),
+            sample.footprint(),
+            sample.lifetime_max(),
+            sample.resident(),
+            m.pressure.as_str(),
+            m.available_percent,
+            m.used,
+            m.compressed,
+            m.swap_used,
+        )
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let result = match self.error.take() {
+            Some(err) => Err(err),
+            None => self.out.flush(),
+        };
+        result.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", self.path.display())))
+    }
 }
