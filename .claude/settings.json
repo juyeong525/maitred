@@ -1,5 +1,19 @@
 {
   "enabledPlugins": {
     "pstack@cursor-plugins": true
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$CLAUDE_PROJECT_DIR/.claude/hooks/poteto-mode.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
   }
 }
