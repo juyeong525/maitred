@@ -32,28 +32,76 @@ fn number(text: &str, prefix: &str, key: &str) -> u64 {
     }
 }
 
+fn sysctl(name: &str) -> u64 {
+    let out = Command::new("/usr/sbin/sysctl")
+        .args(["-n", name])
+        .output()
+        .expect("failed to run sysctl");
+    text(out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("{name} is not a number"))
+}
+
+struct VmStat {
+    used: u64,
+    compressed: u64,
+}
+
+fn vm_stat() -> VmStat {
+    let out = Command::new("/usr/bin/vm_stat")
+        .output()
+        .expect("failed to run vm_stat");
+    let stdout = text(out.stdout);
+    let pages = |name: &str| -> u64 {
+        stdout
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)?
+                    .strip_prefix(':')?
+                    .trim()
+                    .strip_suffix('.')?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("`{name}` missing from vm_stat:\n{stdout}"))
+    };
+    let page = sysctl("hw.pagesize");
+    let compressor = pages("Pages occupied by compressor");
+    let app = pages("Anonymous pages") - pages("Pages purgeable");
+    VmStat {
+        used: (app + pages("Pages wired down") + compressor) * page,
+        compressed: compressor * page,
+    }
+}
+
 #[test]
 fn snapshot_reports_system_memory() {
+    let before = vm_stat();
     let out = maitred(&["measure"]);
+    let after = vm_stat();
     assert_eq!(out.status.code(), Some(0), "stderr: {}", text(out.stderr));
     let stdout = text(out.stdout);
 
-    let sysctl = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .expect("failed to run sysctl");
-    let memsize: u64 = text(sysctl.stdout).trim().parse().expect("hw.memsize");
-    let total = number(&stdout, "", "total_bytes");
-    assert_eq!(total, memsize);
-
+    assert_eq!(number(&stdout, "", "total_bytes"), sysctl("hw.memsize"));
     let pressure = values(&stdout, "", "pressure");
     assert!(
         matches!(pressure.as_slice(), ["normal" | "warning" | "critical"]),
         "pressure: {pressure:?}"
     );
-    let used = number(&stdout, "", "used_bytes");
-    assert!(used <= total, "used {used} > total {total}");
-    assert!(number(&stdout, "", "compressed_bytes") <= used);
+    let slack = 256 * MIB;
+    for (key, before, after) in [
+        ("used_bytes", before.used, after.used),
+        ("compressed_bytes", before.compressed, after.compressed),
+    ] {
+        let value = number(&stdout, "", key);
+        let low = before.min(after).saturating_sub(slack);
+        let high = before.max(after) + slack;
+        assert!(
+            (low..=high).contains(&value),
+            "{key}={value}, vm_stat gives {before} before and {after} after"
+        );
+    }
     assert!(number(&stdout, "", "swap_used_bytes") <= number(&stdout, "", "swap_total_bytes"));
     assert!(number(&stdout, "", "available_percent") <= 100);
 }
