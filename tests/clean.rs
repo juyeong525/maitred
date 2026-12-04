@@ -313,6 +313,22 @@ fn project_in_subfolder_of_live_worktree_is_kept() {
 }
 
 #[test]
+fn missing_generated_project_in_live_worktree_is_kept() {
+    let sb = Sandbox::new("missing_generated_project_in_live_worktree_is_kept");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    let kept = [
+        sb.derived_data("Workspace", &live.join("App.xcworkspace")),
+        sb.derived_data("Project", &live.join("App.xcodeproj")),
+    ];
+
+    let (code, stdout) = run(sb.clean().arg("--delete"));
+
+    assert_eq!(code, Some(0));
+    assert_kept(&kept, &stdout);
+}
+
+#[test]
 fn workspace_path_through_symlink_is_kept() {
     let sb = Sandbox::new("workspace_path_through_symlink_is_kept");
     let main = sb.repo("projects/main");

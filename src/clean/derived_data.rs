@@ -36,7 +36,7 @@ fn judge(dir: &Path) -> Result<Option<Reason>, Skip> {
         return Err(Skip::NoMeta);
     }
     let workspace = workspace_path(&plist).ok_or(Skip::NoMeta)?;
-    let root = workspace.parent().ok_or(Skip::NoMeta)?;
+    let root = project_dir(&workspace).ok_or(Skip::NoMeta)?;
     if !volume_mounted(root) {
         return Err(Skip::VolumeNotMounted);
     }
@@ -54,6 +54,13 @@ fn judge(dir: &Path) -> Result<Option<Reason>, Skip> {
             worktree: root.to_path_buf(),
         })),
         Checkout::Unknown => Err(Skip::GitFailed),
+    }
+}
+
+fn project_dir(workspace: &Path) -> Option<&Path> {
+    match workspace.extension() {
+        Some(ext) if ext == "xcworkspace" || ext == "xcodeproj" => workspace.parent(),
+        _ => Some(workspace),
     }
 }
 
