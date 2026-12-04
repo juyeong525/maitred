@@ -139,7 +139,7 @@ pub struct Run {
     pub samples: usize,
     pub seen: usize,
     pub peak: TreeSample,
-    pub peak_upper: u64,
+    pub peak_lifetime_max: u64,
     pub leftover: TreeSample,
 }
 
@@ -159,12 +159,12 @@ pub fn run(
     let mut tree = ProcessTree::new(child.id());
     let mut samples = 0;
     let mut peak = TreeSample::default();
-    let mut peak_upper = 0;
+    let mut peak_lifetime_max = 0;
     let mut take_sample = |tree: &mut ProcessTree| {
         let sample = tree.sample(start.elapsed());
         on_sample(&sample);
         samples += 1;
-        peak_upper = peak_upper.max(sample.lifetime_max());
+        peak_lifetime_max = peak_lifetime_max.max(sample.lifetime_max());
         if sample.footprint() > peak.footprint() {
             peak = sample.clone();
         }
@@ -191,7 +191,7 @@ pub fn run(
         samples,
         seen: tree.seen(),
         peak,
-        peak_upper,
+        peak_lifetime_max,
         leftover,
     })
 }

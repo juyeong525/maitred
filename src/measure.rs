@@ -93,7 +93,7 @@ fn report(run: &Run) {
     eprintln!("{PREFIX} seen={}", run.seen);
     eprintln!("{PREFIX} peak_footprint_bytes={}", run.peak.footprint());
     eprintln!("{PREFIX} peak_at_ms={}", run.peak.elapsed.as_millis());
-    eprintln!("{PREFIX} peak_upper_bytes={}", run.peak_upper);
+    eprintln!("{PREFIX} peak_lifetime_max_bytes={}", run.peak_lifetime_max);
     for (name, (count, bytes)) in groups(&run.peak) {
         eprintln!("{PREFIX} peak_group={name} count={count} bytes={bytes}");
     }
