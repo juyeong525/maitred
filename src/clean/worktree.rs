@@ -7,7 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::{Findings, Reason, Skip, path_line};
+use super::{Findings, Reason, Skip, path_line, volume_mounted};
 
 const CACHES: [(&str, &[&str]); 5] = [
     ("node_modules", &["package.json"]),
@@ -98,11 +98,7 @@ pub fn checkout(dir: &Path) -> Checkout {
         return Checkout::Unknown;
     };
     if !out.status.success() {
-        return if String::from_utf8_lossy(&out.stderr).contains("not a git repository") {
-            Checkout::Unregistered
-        } else {
-            Checkout::Unknown
-        };
+        return outside_any_checkout(dir);
     }
     let Ok(top) = fs::canonicalize(path_line(&out.stdout)) else {
         return Checkout::Unknown;
@@ -125,6 +121,36 @@ pub fn checkout(dir: &Path) -> Checkout {
     }
 }
 
+fn outside_any_checkout(dir: &Path) -> Checkout {
+    let Ok(dir) = fs::canonicalize(dir) else {
+        return Checkout::Unknown;
+    };
+    for ancestor in dir.ancestors() {
+        match fs::symlink_metadata(ancestor.join(".git")) {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() && gitdir_missing(ancestor) => {
+                return Checkout::Unregistered;
+            }
+            _ => return Checkout::Unknown,
+        }
+    }
+    Checkout::Unregistered
+}
+
+fn gitdir_missing(worktree: &Path) -> bool {
+    let Ok(link) = fs::read_to_string(worktree.join(".git")) else {
+        return false;
+    };
+    let Some(gitdir) = link.strip_prefix("gitdir: ") else {
+        return false;
+    };
+    let gitdir = worktree.join(gitdir.trim_end());
+    match fs::symlink_metadata(&gitdir) {
+        Err(err) if err.kind() == ErrorKind::NotFound => volume_mounted(&gitdir),
+        _ => false,
+    }
+}
+
 fn git(dir: &Path, args: &[&str]) -> io::Result<Output> {
     let mut command = Command::new("git");
     for (key, _) in env::vars_os() {
@@ -132,10 +158,5 @@ fn git(dir: &Path, args: &[&str]) -> io::Result<Output> {
             command.env_remove(key);
         }
     }
-    command
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
+    command.arg("-C").arg(dir).args(args).output()
 }

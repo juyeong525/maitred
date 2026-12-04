@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::{self, File, FileTimes};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{Duration, SystemTime};
@@ -188,13 +188,21 @@ fn delete_removes_orphans_and_keeps_the_rest() {
     );
     let no_plist = sb.home.join("Library/Developer/Xcode/DerivedData/NoPlist");
     fs::create_dir_all(&no_plist).unwrap();
+    let off_volume = sb.path("projects/off-volume");
+    fs::create_dir_all(&off_volume).unwrap();
+    fs::write(
+        off_volume.join(".git"),
+        "gitdir: /Volumes/maitred-test-not-mounted/repo/.git/worktrees/off-volume\n",
+    )
+    .unwrap();
+    let off_volume = sb.derived_data("OffVolume", &workspace(&off_volume));
 
     let (code, stdout) = run(sb.clean().arg("--delete"));
 
     assert_eq!(code, Some(0));
     assert!(!gone.exists(), "stdout:\n{stdout}");
     assert!(!detached.exists(), "stdout:\n{stdout}");
-    for kept in [repo, live, unmounted, no_plist] {
+    for kept in [repo, live, unmounted, no_plist, off_volume] {
         assert!(kept.exists(), "{} was deleted", kept.display());
     }
 }
@@ -335,6 +343,47 @@ fn unregistered_checkouts_are_removed() {
 
     assert_eq!(code, Some(0));
     assert!(live.exists());
+    for dir in removed {
+        assert!(
+            !dir.exists(),
+            "{} was kept\nstdout:\n{stdout}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn verdict_does_not_depend_on_git_error_wording() {
+    let sb = Sandbox::new("verdict_does_not_depend_on_git_error_wording");
+    let main = sb.repo("projects/main");
+    let live = sb.worktree(&main, "projects/live");
+    let residue = sb.worktree(&main, "projects/residue");
+    sb.git(&["-C", text(&main), "worktree", "remove", text(&residue)]);
+    let gitdir_gone = sb.worktree(&main, "projects/gitdir-gone");
+    fs::remove_dir_all(gitdir(&gitdir_gone)).unwrap();
+    let corrupt = sb.path("projects/corrupt");
+    put(&corrupt, &[".git"]);
+
+    let live = sb.derived_data("Live", &workspace(&live));
+    let corrupt = sb.derived_data("Corrupt", &workspace(&corrupt));
+    let removed = [
+        sb.derived_data("Residue", &workspace(&residue)),
+        sb.derived_data("GitdirGone", &workspace(&gitdir_gone)),
+    ];
+    let bin = sb.path("unfamiliar-git");
+    put(&bin, &["git"]);
+    fs::write(
+        bin.join("git"),
+        "#!/bin/sh\necho 'fatal: wording from another git' >&2\nexit 128\n",
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (code, stdout) = run(sb.clean().arg("--delete").env("PATH", &bin));
+
+    assert_eq!(code, Some(0));
+    assert!(live.exists(), "stdout:\n{stdout}");
+    assert!(corrupt.exists(), "stdout:\n{stdout}");
     for dir in removed {
         assert!(
             !dir.exists(),

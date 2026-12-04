@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -186,6 +186,18 @@ fn path_line(stdout: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(
         stdout.strip_suffix(b"\n").unwrap_or(stdout),
     ))
+}
+
+fn volume_mounted(path: &Path) -> bool {
+    let mut parts = path.components();
+    match (parts.next(), parts.next(), parts.next()) {
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(top)),
+            Some(Component::Normal(volume)),
+        ) if top == "Volumes" => Path::new("/Volumes").join(volume).exists(),
+        _ => true,
+    }
 }
 
 impl fmt::Display for Reason {

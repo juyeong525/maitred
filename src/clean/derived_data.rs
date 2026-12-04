@@ -1,10 +1,10 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::worktree::{Checkout, checkout};
-use super::{Findings, Reason, Skip, path_line};
+use super::{Findings, Reason, Skip, path_line, volume_mounted};
 
 pub fn scan(home: &Path, out: &mut Findings) {
     let entries = match fs::read_dir(home.join("Library/Developer/Xcode/DerivedData")) {
@@ -65,16 +65,4 @@ fn workspace_path(plist: &Path) -> Option<PathBuf> {
         .ok()?;
     let path = out.status.success().then(|| path_line(&out.stdout))?;
     path.is_absolute().then_some(path)
-}
-
-fn volume_mounted(path: &Path) -> bool {
-    let mut parts = path.components();
-    match (parts.next(), parts.next(), parts.next()) {
-        (
-            Some(Component::RootDir),
-            Some(Component::Normal(top)),
-            Some(Component::Normal(volume)),
-        ) if top == "Volumes" => Path::new("/Volumes").join(volume).exists(),
-        _ => true,
-    }
 }
