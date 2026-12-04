@@ -2,7 +2,7 @@ use std::env;
 use std::fs::{self, File, FileTimes};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
 use std::time::{Duration, SystemTime};
 
 struct Sandbox {
@@ -12,14 +12,23 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(name: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let root = env::temp_dir().join(format!("maitred-{}-{name}", process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = root.join("home");
         fs::create_dir_all(&home).unwrap();
-        // CARGO_TARGET_TMPDIR is inside this checkout. A .git file with a dead
-        // gitdir stops git's upward search here, as it would outside any repo.
-        let dead = root.join("no-such-gitdir");
-        fs::write(root.join(".git"), format!("gitdir: {}\n", dead.display())).unwrap();
+        let probe = Command::new("git")
+            .env_clear()
+            .env("PATH", env::var_os("PATH").expect("PATH is not set"))
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .unwrap();
+        assert!(
+            !probe.status.success(),
+            "sandbox {} is inside a git repository",
+            root.display()
+        );
         Sandbox { root, home }
     }
 
@@ -99,6 +108,12 @@ impl Sandbox {
     }
 }
 
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
 fn plist(workspace: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -174,11 +189,11 @@ fn delete_removes_orphans_and_keeps_the_rest() {
     let no_plist = sb.home.join("Library/Developer/Xcode/DerivedData/NoPlist");
     fs::create_dir_all(&no_plist).unwrap();
 
-    let (code, _) = run(sb.clean().arg("--delete"));
+    let (code, stdout) = run(sb.clean().arg("--delete"));
 
     assert_eq!(code, Some(0));
-    assert!(!gone.exists());
-    assert!(!detached.exists());
+    assert!(!gone.exists(), "stdout:\n{stdout}");
+    assert!(!detached.exists(), "stdout:\n{stdout}");
     for kept in [repo, live, unmounted, no_plist] {
         assert!(kept.exists(), "{} was deleted", kept.display());
     }
@@ -227,14 +242,17 @@ fn verdict_does_not_depend_on_current_directory() {
             other
         };
 
-        let (code, _) = run(sb.clean().arg("--delete").current_dir(&cwd));
+        let (code, stdout) = run(sb.clean().arg("--delete").current_dir(&cwd));
 
         assert_eq!(code, Some(0), "{case}");
         assert!(
             live.exists(),
             "{case}: live worktree's DerivedData was deleted"
         );
-        assert!(!residue.exists(), "{case}: residue's DerivedData was kept");
+        assert!(
+            !residue.exists(),
+            "{case}: residue's DerivedData was kept\nstdout:\n{stdout}"
+        );
     }
 }
 
@@ -313,12 +331,16 @@ fn unregistered_checkouts_are_removed() {
         sb.derived_data("Moved", &workspace(&moved)),
     ];
 
-    let (code, _) = run(sb.clean().arg("--delete"));
+    let (code, stdout) = run(sb.clean().arg("--delete"));
 
     assert_eq!(code, Some(0));
     assert!(live.exists());
     for dir in removed {
-        assert!(!dir.exists(), "{} was kept", dir.display());
+        assert!(
+            !dir.exists(),
+            "{} was kept\nstdout:\n{stdout}",
+            dir.display()
+        );
     }
 }
 
@@ -365,11 +387,14 @@ fn root_removes_build_caches_of_unregistered_worktrees_only() {
         put(dir, &["package.json", "node_modules/pkg/index.js"]);
     }
 
-    let (code, _) = run(sb.clean().arg("--delete").arg("--root").arg(sb.path("ws")));
+    let (code, stdout) = run(sb.clean().arg("--delete").arg("--root").arg(sb.path("ws")));
 
     assert_eq!(code, Some(0));
     for removed in ["node_modules", "app/build", "Pods"] {
-        assert!(!gone.join(removed).exists(), "{removed} was kept");
+        assert!(
+            !gone.join(removed).exists(),
+            "{removed} was kept\nstdout:\n{stdout}"
+        );
     }
     let kept = [
         gone.join("package.json"),
