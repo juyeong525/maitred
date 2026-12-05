@@ -1,3 +1,4 @@
+mod clean;
 mod measure;
 mod memory;
 
@@ -32,7 +33,7 @@ enum Command {
     /// 맥 탐지·측정·예산 결정
     Setup,
     /// 캐시 정리, 빌린 자원 반납
-    Clean,
+    Clean(clean::Args),
 }
 
 fn main() -> ExitCode {
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
         Command::Status => not_implemented("status"),
         Command::Measure(args) => measure::run(args),
         Command::Setup => not_implemented("setup"),
-        Command::Clean => not_implemented("clean"),
+        Command::Clean(args) => clean::run(args),
     }
 }
 
