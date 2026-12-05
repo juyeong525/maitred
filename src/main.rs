@@ -1,4 +1,6 @@
 mod clean;
+mod measure;
+mod memory;
 
 use std::process::ExitCode;
 
@@ -25,6 +27,9 @@ enum Command {
     Queue,
     /// 예산, 쓰는 중인 자원, 메모리 압력 보기
     Status,
+    /// 메모리 신호와 명령의 최대 메모리 측정(개발용)
+    #[command(hide = true)]
+    Measure(measure::Args),
     /// 맥 탐지·측정·예산 결정
     Setup,
     /// 캐시 정리, 빌린 자원 반납
@@ -36,6 +41,7 @@ fn main() -> ExitCode {
         Command::Seat { .. } => not_implemented("seat"),
         Command::Queue => not_implemented("queue"),
         Command::Status => not_implemented("status"),
+        Command::Measure(args) => measure::run(args),
         Command::Setup => not_implemented("setup"),
         Command::Clean(args) => clean::run(args),
     }
