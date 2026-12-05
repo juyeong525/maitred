@@ -1,6 +1,8 @@
 mod clean;
+mod exit;
 mod measure;
 mod memory;
+mod size;
 
 use std::process::ExitCode;
 

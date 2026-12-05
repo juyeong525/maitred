@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, ExitStatus};
 use std::time::Duration;
 
+use crate::exit;
 use crate::memory::{self, Run, RunError, SystemMemory, TreeSample};
 
 const PREFIX: &str = "maitred measure:";
@@ -71,17 +72,9 @@ fn measure(
     match run {
         Ok(run) => {
             report(&run);
-            Ok(exit_code(run.status))
+            Ok(exit::status(run.status))
         }
-        Err(RunError::Spawn(err)) => {
-            eprintln!("{PREFIX} {program}: {err}");
-            let code = if err.kind() == io::ErrorKind::NotFound {
-                127
-            } else {
-                126
-            };
-            Ok(ExitCode::from(code))
-        }
+        Err(RunError::Spawn(err)) => Ok(exit::spawn_failed(PREFIX, program, &err)),
         Err(RunError::Wait(err)) => Err(io::Error::new(err.kind(), format!("{program}: {err}"))),
     }
 }
@@ -129,14 +122,6 @@ fn describe(status: ExitStatus) -> String {
         (None, Some(signal)) => format!("signal:{signal}"),
         (None, None) => "unknown".to_owned(),
     }
-}
-
-fn exit_code(status: ExitStatus) -> ExitCode {
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(1);
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
 
 struct Trace {
