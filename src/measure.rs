@@ -61,10 +61,12 @@ fn measure(
     trace: Option<PathBuf>,
 ) -> io::Result<ExitCode> {
     let mut trace = trace.map(Trace::create).transpose()?;
-    let run = memory::run(Command::new(program).args(rest), interval, |sample| {
-        if let Some(trace) = &mut trace {
-            trace.row(sample);
-        }
+    let run = memory::spawn(Command::new(program).args(rest)).and_then(|running| {
+        running.wait(interval, |sample| {
+            if let Some(trace) = &mut trace {
+                trace.row(sample);
+            }
+        })
     });
     if let Some(trace) = trace {
         trace.finish();

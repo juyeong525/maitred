@@ -191,12 +191,14 @@ impl Signals {
         Self { previous }
     }
 
-    pub(super) fn forward(&self, group: u32) {
+    pub(super) fn forward(&self, group: u32) -> bool {
         let signal = CAUGHT.swap(0, Ordering::Relaxed);
-        if signal != 0 {
-            signal_group(group, signal);
-            signal_group(group, libc::SIGCONT);
+        if signal == 0 {
+            return false;
         }
+        signal_group(group, signal);
+        signal_group(group, libc::SIGCONT);
+        true
     }
 }
 

@@ -248,6 +248,54 @@ fn terminating_maitred_ends_the_command_and_keeps_the_report() {
 }
 
 #[test]
+fn command_ignoring_the_signal_is_killed_ten_seconds_later() {
+    let dir = std::env::temp_dir().join(format!("maitred-kill-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let pid_file = dir.join("pid");
+    let maitred = Command::new(env!("CARGO_BIN_EXE_maitred"))
+        .args([
+            "measure",
+            "--interval-ms",
+            "20",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!(
+                "trap '' TERM; exec >/dev/null 2>&1; /bin/sleep 30 & echo $! > {}; wait",
+                pid_file.display()
+            ),
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run maitred");
+    let mut sleep = String::new();
+    assert!(eventually(|| {
+        sleep = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        sleep.ends_with('\n')
+    }));
+    let sleep = sleep.trim();
+
+    assert!(kill("-TERM", &maitred.id().to_string()));
+    let termed = Instant::now();
+    let out = maitred.wait_with_output().expect("wait for maitred");
+    let waited = termed.elapsed();
+    let sleep_ended = eventually(|| !kill("-0", sleep));
+    if !sleep_ended {
+        kill("-KILL", sleep);
+    }
+    std::fs::remove_dir_all(&dir).expect("remove temp dir");
+
+    assert!(sleep_ended, "command outlived maitred");
+    assert_eq!(out.status.code(), Some(137));
+    let stderr = text(out.stderr);
+    assert_eq!(values(&stderr, SUMMARY, "exit"), ["signal:9"], "{stderr}");
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(20)).contains(&waited),
+        "maitred exited {waited:?} after TERM"
+    );
+}
+
+#[test]
 fn exit_status_is_forwarded() {
     let out = measure("exit 3", &[]);
     assert_eq!(out.status.code(), Some(3));

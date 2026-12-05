@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
 use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -148,52 +148,78 @@ pub enum RunError {
     Wait(io::Error),
 }
 
-pub fn run(
-    cmd: &mut Command,
-    interval: Duration,
-    mut on_sample: impl FnMut(&TreeSample),
-) -> Result<Run, RunError> {
+const KILL_AFTER: Duration = Duration::from_secs(10);
+
+pub struct Running {
+    child: Child,
+    signals: darwin::Signals,
+    start: Instant,
+    tree: ProcessTree,
+}
+
+pub fn spawn(cmd: &mut Command) -> Result<Running, RunError> {
     let signals = darwin::Signals::catch();
-    let mut child = cmd.process_group(0).spawn().map_err(RunError::Spawn)?;
-    let start = Instant::now();
-    let mut tree = ProcessTree::new(child.id());
-    let mut samples = 0;
-    let mut peak = TreeSample::default();
-    let mut peak_lifetime_max = 0;
-    let mut take_sample = |tree: &mut ProcessTree| {
-        let sample = tree.sample(start.elapsed());
-        on_sample(&sample);
-        samples += 1;
-        peak_lifetime_max = peak_lifetime_max.max(sample.lifetime_max());
-        if sample.footprint() > peak.footprint() {
-            peak = sample.clone();
-        }
-        sample
-    };
-    let status = loop {
-        take_sample(&mut tree);
-        signals.forward(child.id());
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(interval),
-            Err(err) => {
-                darwin::kill_group(child.id());
-                let _ = child.wait();
-                return Err(RunError::Wait(err));
-            }
-        }
-    };
-    let elapsed = start.elapsed();
-    let leftover = take_sample(&mut tree);
-    Ok(Run {
-        status,
-        elapsed,
-        samples,
-        seen: tree.seen(),
-        peak,
-        peak_lifetime_max,
-        leftover,
+    let child = cmd.process_group(0).spawn().map_err(RunError::Spawn)?;
+    Ok(Running {
+        start: Instant::now(),
+        tree: ProcessTree::new(child.id()),
+        child,
+        signals,
     })
+}
+
+impl Running {
+    pub fn wait(
+        mut self,
+        interval: Duration,
+        mut on_sample: impl FnMut(&TreeSample),
+    ) -> Result<Run, RunError> {
+        let group = self.child.id();
+        let start = self.start;
+        let mut samples = 0;
+        let mut peak = TreeSample::default();
+        let mut peak_lifetime_max = 0;
+        let mut take_sample = |tree: &mut ProcessTree| {
+            let sample = tree.sample(start.elapsed());
+            on_sample(&sample);
+            samples += 1;
+            peak_lifetime_max = peak_lifetime_max.max(sample.lifetime_max());
+            if sample.footprint() > peak.footprint() {
+                peak = sample.clone();
+            }
+            sample
+        };
+        let mut forwarded = None;
+        let status = loop {
+            take_sample(&mut self.tree);
+            if self.signals.forward(group) {
+                forwarded.get_or_insert_with(Instant::now);
+            }
+            if forwarded.is_some_and(|at| at.elapsed() >= KILL_AFTER) {
+                darwin::kill_group(group);
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(interval),
+                Err(err) => {
+                    darwin::kill_group(group);
+                    let _ = self.child.wait();
+                    return Err(RunError::Wait(err));
+                }
+            }
+        };
+        let elapsed = start.elapsed();
+        let leftover = take_sample(&mut self.tree);
+        Ok(Run {
+            status,
+            elapsed,
+            samples,
+            seen: self.tree.seen(),
+            peak,
+            peak_lifetime_max,
+            leftover,
+        })
+    }
 }
 
 pub fn self_cpu_time() -> Duration {
