@@ -206,6 +206,10 @@ impl Seat {
         fs::read_to_string(self.dir.join("seats").join(self.pid())).unwrap_or_default()
     }
 
+    fn group_recorded(&self) -> bool {
+        self.record().contains("group_pid=")
+    }
+
     fn wait(&mut self, limit: Duration) -> Option<ExitStatus> {
         let mut status = None;
         within(limit, || {
@@ -331,9 +335,7 @@ fn a_killed_seat_keeps_its_reservation_while_its_command_runs() {
     let sandbox = Sandbox::new("orphan", 1, &[("a", 1), ("b", 1)]);
     let mut a = sandbox.seat("a", "a", &held("a"));
     assert!(eventually(|| sandbox.started() == ["a"]));
-    // The seat records its command group just after spawning it. A seat killed
-    // before that loses its reservation by design (docs/seat.md).
-    assert!(eventually(|| a.record().contains("group_pid=")));
+    assert!(eventually(|| a.group_recorded()));
     a.kill();
 
     let mut b = sandbox.seat("b", "b", "echo start b >> trace");
@@ -351,7 +353,7 @@ fn a_seat_whose_command_is_also_gone_frees_its_reservation() {
     let sandbox = Sandbox::new("reclaim", 1, &[("a", 1), ("b", 1)]);
     let mut a = sandbox.seat("a", "a", &held("a"));
     assert!(eventually(|| sandbox.started() == ["a"]));
-    assert!(eventually(|| a.record().contains("group_pid=")));
+    assert!(eventually(|| a.group_recorded()));
     a.kill();
     a.kill_group();
     assert!(eventually(|| !a.group_alive()));

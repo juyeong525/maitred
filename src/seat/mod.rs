@@ -201,7 +201,6 @@ impl fmt::Display for Wait {
 }
 
 fn nested(records: &Records) -> bool {
-    // SAFETY: getpgrp has no preconditions and cannot fail.
     let own = unsafe { libc::getpgrp() };
     records.seats.iter().any(|seat| {
         seat.state == State::Seated
