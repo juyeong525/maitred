@@ -33,5 +33,6 @@ check MCSeatReleaseOnSeatDeath RunningCommandHoldsSeat
 check MCSeatNoRestore WaiterAdmitted
 check MCSeatSweepTakesHeld SweepExclusive
 check MCSeatSeatTakesClosing SweepExclusive
+check MCSeatOrphanFreesDevice SweepExclusive
 check MCSeatRetryForever WaiterAdmitted
 exit $status

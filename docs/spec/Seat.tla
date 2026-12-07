@@ -3,14 +3,14 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS Seats, Budget, Cost, Needs, MaxDaemon, Recurring,
           AllAtOnce, LoneRule, KeepWhileCommandRuns, PassOnlyWhileBusy,
-          Lend, SweepSkipsHeld, MarkHoldsDevice, CapTries, MaxTries
+          Lend, SweepSkipsHeld, MarkHoldsDevice, ToolHoldsMark, CapTries, MaxTries
 
 Resources == {"mem", "dev"}
 Devices == Resources \ {"mem"}
 
-VARIABLES phase, alive, cmd, held, ticket, daemons, pressure, lent, closing, tries
+VARIABLES phase, alive, cmd, held, ticket, daemons, pressure, lent, closer, orphan, tries
 
-vars == <<phase, alive, cmd, held, ticket, daemons, pressure, lent, closing, tries>>
+vars == <<phase, alive, cmd, held, ticket, daemons, pressure, lent, closer, orphan, tries>>
 
 TypeOK ==
     /\ phase \in [Seats -> {"idle", "waiting", "seated", "done"}]
@@ -21,7 +21,8 @@ TypeOK ==
     /\ daemons \in 0..MaxDaemon
     /\ pressure \in {"normal", "warning"}
     /\ lent \in BOOLEAN
-    /\ closing \in BOOLEAN
+    /\ closer \in {"none", "up", "down"}
+    /\ orphan \in BOOLEAN
     /\ tries \in 0..MaxTries
 
 RECURSIVE SumCost(_)
@@ -35,7 +36,8 @@ LiveRecords == {s \in Records : Live(s)}
 Gone == Records \ LiveRecords
 Waiters == {s \in LiveRecords : phase[s] = "waiting"}
 Holders(r) == {s \in LiveRecords : r \in held[s]}
-Closing == MarkHoldsDevice /\ closing
+Orphaned == closer = "down" /\ (ToolHoldsMark => ~orphan)
+Closing == MarkHoldsDevice /\ IF ToolHoldsMark THEN closer # "none" ELSE closer = "up"
 DeviceBusy(t) == \E r \in Needs[t] \cap Devices : Holders(r) # {} \/ Closing
 Passable(t) == IF PassOnlyWhileBusy THEN DeviceBusy(t) ELSE Needs[t] \cap Devices # {}
 IsHead(s) == \A t \in Waiters : ticket[t] < ticket[s] => Passable(t)
@@ -58,7 +60,8 @@ Init ==
     /\ daemons = 0
     /\ pressure = "normal"
     /\ lent = FALSE
-    /\ closing = FALSE
+    /\ closer = "none"
+    /\ orphan = FALSE
     /\ tries = 0
 
 Arrive(s) ==
@@ -70,7 +73,7 @@ Arrive(s) ==
     /\ ticket' = [t \in Seats |->
                     IF t = s THEN Cardinality(LiveRecords) + 1
                     ELSE IF t \in LiveRecords THEN Rank(t) ELSE 0]
-    /\ UNCHANGED <<alive, daemons, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<alive, daemons, pressure, lent, closer, orphan, tries>>
 
 Admit(s) ==
     /\ AllAtOnce
@@ -80,7 +83,7 @@ Admit(s) ==
     /\ \A r \in Needs[s] : Fits(s, r)
     /\ phase' = [PhaseAfterReap EXCEPT ![s] = "seated"]
     /\ held' = [HeldAfterReap EXCEPT ![s] = Needs[s]]
-    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, lent, closer, orphan, tries>>
 
 Grab(s, r) ==
     /\ ~AllAtOnce
@@ -91,19 +94,19 @@ Grab(s, r) ==
     /\ held' = [HeldAfterReap EXCEPT ![s] = held[s] \cup {r}]
     /\ phase' = [PhaseAfterReap EXCEPT
                     ![s] = IF held[s] \cup {r} = Needs[s] THEN "seated" ELSE "waiting"]
-    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, lent, closer, orphan, tries>>
 
 Spawn(s) ==
     /\ phase[s] = "seated"
     /\ alive[s]
     /\ cmd[s] = "none"
     /\ cmd' = [cmd EXCEPT ![s] = "running"]
-    /\ UNCHANGED <<phase, alive, held, ticket, daemons, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<phase, alive, held, ticket, daemons, pressure, lent, closer, orphan, tries>>
 
 End(s) ==
     /\ cmd[s] = "running"
     /\ cmd' = [cmd EXCEPT ![s] = "ended"]
-    /\ UNCHANGED <<phase, alive, held, ticket, daemons, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<phase, alive, held, ticket, daemons, pressure, lent, closer, orphan, tries>>
 
 Leave(s) ==
     /\ phase[s] = "seated"
@@ -112,75 +115,91 @@ Leave(s) ==
     /\ phase' = [phase EXCEPT ![s] = "done"]
     /\ held' = [held EXCEPT ![s] = {}]
     /\ lent' = (lent \/ (Lend /\ "dev" \in held[s]))
-    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, closing, tries>>
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, closer, orphan, tries>>
 
 Crash(s) ==
     /\ alive[s]
     /\ phase[s] # "done"
     /\ alive' = [alive EXCEPT ![s] = FALSE]
     /\ lent' = (lent \/ (Lend /\ "dev" \in held[s]))
-    /\ UNCHANGED <<phase, cmd, held, ticket, daemons, pressure, closing, tries>>
+    /\ UNCHANGED <<phase, cmd, held, ticket, daemons, pressure, closer, orphan, tries>>
 
 Reap ==
     /\ Gone # {}
     /\ phase' = PhaseAfterReap
     /\ held' = HeldAfterReap
-    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure, lent, closer, orphan, tries>>
 
 Daemon ==
     /\ daemons' \in (0..MaxDaemon) \ {daemons}
-    /\ UNCHANGED <<phase, alive, cmd, held, ticket, pressure, lent, closing, tries>>
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, pressure, lent, closer, orphan, tries>>
 
 Mark ==
     /\ lent
-    /\ ~closing
+    /\ closer = "none" \/ Orphaned
     /\ CapTries => tries < MaxTries
     /\ SweepSkipsHeld => Holders("dev") = {}
-    /\ closing' = TRUE
+    /\ closer' = "up"
     /\ tries' = IF CapTries THEN tries + 1 ELSE tries
-    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, lent>>
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, lent, orphan>>
 
 Close ==
-    /\ closing
-    /\ closing' = FALSE
+    /\ closer = "up"
+    /\ closer' = "none"
     /\ lent' = FALSE
     /\ tries' = 0
-    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure>>
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, orphan>>
 
 Fail ==
-    /\ closing
-    /\ closing' = FALSE
+    /\ closer = "up"
+    /\ closer' = "none"
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, lent, orphan, tries>>
+
+Abandon ==
+    /\ closer = "up"
+    /\ closer' = "down"
+    /\ orphan' \in {orphan, TRUE}
     /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, lent, tries>>
 
-GiveUp ==
+Land ==
+    /\ orphan
+    /\ orphan' = FALSE
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, lent, closer, tries>>
+
+ReRead ==
+    /\ CapTries
     /\ lent
-    /\ ~closing
     /\ tries = MaxTries
-    /\ lent' = FALSE
-    /\ tries' = 0
-    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, closing>>
+    /\ closer = "none" \/ Orphaned
+    /\ SweepSkipsHeld => Holders("dev") = {}
+    /\ closer' = "none"
+    /\ \/ lent' = FALSE /\ tries' = 0
+       \/ Orphaned /\ UNCHANGED <<lent, tries>>
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, pressure, orphan>>
+
+TakeOver == Orphaned /\ (Mark \/ ReRead)
 
 Spike ==
     /\ pressure = "normal"
     /\ pressure' = "warning"
-    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, lent, closing, tries>>
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, lent, closer, orphan, tries>>
 
 Relieve ==
     /\ pressure = "warning"
     /\ pressure' = "normal"
-    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, lent, closing, tries>>
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons, lent, closer, orphan, tries>>
 
 Progress ==
     \/ \E s \in Seats : Admit(s) \/ Spawn(s) \/ End(s) \/ Leave(s)
     \/ \E s \in Seats, r \in Resources : Grab(s, r)
     \/ Reap
-    \/ Close \/ Fail
+    \/ Close \/ Fail \/ Land \/ TakeOver
 
 Next ==
     \/ Progress
     \/ \E s \in Seats : Arrive(s) \/ Crash(s)
     \/ Daemon \/ Spike \/ Relieve
-    \/ Mark \/ GiveUp
+    \/ Mark \/ Abandon \/ ReRead
 
 Fairness ==
     /\ \A s \in Seats : WF_vars(Spawn(s)) /\ WF_vars(End(s)) /\ WF_vars(Leave(s))
@@ -188,7 +207,8 @@ Fairness ==
     /\ \A s \in Seats, r \in Resources : SF_vars(Grab(s, r))
     /\ WF_vars(Reap)
     /\ WF_vars(Close \/ Fail)
-    /\ WF_vars(GiveUp)
+    /\ WF_vars(Land)
+    /\ WF_vars(TakeOver)
     /\ WF_vars(Relieve)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -198,7 +218,7 @@ WithinBudget ==
 
 DeviceExclusive == Cardinality(Holders("dev")) <= 1
 
-SweepExclusive == closing => Holders("dev") = {}
+SweepExclusive == closer = "up" \/ orphan => Holders("dev") = {}
 
 FifoOrder ==
     \A s, t \in LiveRecords :
