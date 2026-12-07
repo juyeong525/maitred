@@ -3,6 +3,7 @@ use std::path::Path;
 
 use super::disk;
 use super::{Findings, Skip};
+use crate::size;
 
 const GIB: u64 = 1 << 30;
 
@@ -62,22 +63,11 @@ pub fn parse_cap(arg: &str) -> Result<Cap, String> {
             format!("모르는 공유 캐시 `{name}` (가능: {})", names.join(", "))
         })?;
     let bytes =
-        parse_size(size).ok_or_else(|| format!("잘못된 크기 `{size}` (예: 512K, 300M, 2G)"))?;
+        size::parse(size).ok_or_else(|| format!("잘못된 크기 `{size}` (예: 512K, 300M, 2G)"))?;
     Ok(Cap {
         name: cache.name,
         bytes,
     })
-}
-
-fn parse_size(size: &str) -> Option<u64> {
-    let last = size.len().checked_sub(1)?;
-    let (digits, shift) = match size.as_bytes()[last].to_ascii_uppercase() {
-        b'K' => (&size[..last], 10),
-        b'M' => (&size[..last], 20),
-        b'G' => (&size[..last], 30),
-        _ => (size, 0),
-    };
-    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
 pub fn scan(home: &Path, caps: &[Cap], out: &mut Findings) {

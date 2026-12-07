@@ -1,0 +1,169 @@
+---------------------------- MODULE Seat ----------------------------
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS Seats, Budget, Cost, Needs, MaxDaemon,
+          AllAtOnce, LoneRule, KeepWhileCommandRuns
+
+Resources == {"mem", "dev"}
+
+VARIABLES phase, alive, cmd, held, ticket, daemons, pressure
+
+vars == <<phase, alive, cmd, held, ticket, daemons, pressure>>
+
+TypeOK ==
+    /\ phase \in [Seats -> {"idle", "waiting", "seated", "done"}]
+    /\ alive \in [Seats -> BOOLEAN]
+    /\ cmd \in [Seats -> {"none", "running", "ended"}]
+    /\ held \in [Seats -> SUBSET Resources]
+    /\ ticket \in [Seats -> Nat]
+    /\ daemons \in 0..MaxDaemon
+    /\ pressure \in {"normal", "warning"}
+
+RECURSIVE SumCost(_)
+SumCost(S) ==
+    IF S = {} THEN 0
+    ELSE LET x == CHOOSE y \in S : TRUE IN Cost[x] + SumCost(S \ {x})
+
+Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A x \in S : x <= m
+
+Records == {s \in Seats : phase[s] \in {"waiting", "seated"}}
+Live(s) == alive[s] \/ (KeepWhileCommandRuns /\ cmd[s] = "running")
+LiveRecords == {s \in Records : Live(s)}
+Gone == Records \ LiveRecords
+Waiters == {s \in LiveRecords : phase[s] = "waiting"}
+Holders(r) == {s \in LiveRecords : r \in held[s]}
+IsHead(s) == \A t \in Waiters : ticket[s] <= ticket[t]
+
+Fits(s, r) ==
+    CASE r = "mem" -> \/ LoneRule /\ Holders("mem") = {}
+                      \/ SumCost(Holders("mem")) + daemons + Cost[s] <= Budget
+      [] r = "dev" -> Holders("dev") = {}
+
+PhaseAfterReap == [t \in Seats |-> IF t \in Gone THEN "done" ELSE phase[t]]
+HeldAfterReap == [t \in Seats |-> IF t \in Gone THEN {} ELSE held[t]]
+
+Init ==
+    /\ phase = [s \in Seats |-> "idle"]
+    /\ alive = [s \in Seats |-> TRUE]
+    /\ cmd = [s \in Seats |-> "none"]
+    /\ held = [s \in Seats |-> {}]
+    /\ ticket = [s \in Seats |-> 0]
+    /\ daemons = 0
+    /\ pressure = "normal"
+
+Arrive(s) ==
+    /\ phase[s] = "idle"
+    /\ alive[s]
+    /\ phase' = [PhaseAfterReap EXCEPT ![s] = "waiting"]
+    /\ held' = HeldAfterReap
+    /\ ticket' = [ticket EXCEPT ![s] = Max({ticket[t] : t \in LiveRecords}) + 1]
+    /\ UNCHANGED <<alive, cmd, daemons, pressure>>
+
+Admit(s) ==
+    /\ AllAtOnce
+    /\ s \in Waiters
+    /\ IsHead(s)
+    /\ pressure = "normal"
+    /\ \A r \in Needs[s] : Fits(s, r)
+    /\ phase' = [PhaseAfterReap EXCEPT ![s] = "seated"]
+    /\ held' = [HeldAfterReap EXCEPT ![s] = Needs[s]]
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure>>
+
+Grab(s, r) ==
+    /\ ~AllAtOnce
+    /\ s \in Waiters
+    /\ r \in Needs[s] \ held[s]
+    /\ pressure = "normal"
+    /\ Fits(s, r)
+    /\ held' = [HeldAfterReap EXCEPT ![s] = held[s] \cup {r}]
+    /\ phase' = [PhaseAfterReap EXCEPT
+                    ![s] = IF held[s] \cup {r} = Needs[s] THEN "seated" ELSE "waiting"]
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure>>
+
+Spawn(s) ==
+    /\ phase[s] = "seated"
+    /\ alive[s]
+    /\ cmd[s] = "none"
+    /\ cmd' = [cmd EXCEPT ![s] = "running"]
+    /\ UNCHANGED <<phase, alive, held, ticket, daemons, pressure>>
+
+End(s) ==
+    /\ cmd[s] = "running"
+    /\ cmd' = [cmd EXCEPT ![s] = "ended"]
+    /\ UNCHANGED <<phase, alive, held, ticket, daemons, pressure>>
+
+Leave(s) ==
+    /\ phase[s] = "seated"
+    /\ alive[s]
+    /\ cmd[s] = "ended"
+    /\ phase' = [phase EXCEPT ![s] = "done"]
+    /\ held' = [held EXCEPT ![s] = {}]
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure>>
+
+Crash(s) ==
+    /\ alive[s]
+    /\ phase[s] # "done"
+    /\ alive' = [alive EXCEPT ![s] = FALSE]
+    /\ UNCHANGED <<phase, cmd, held, ticket, daemons, pressure>>
+
+Reap ==
+    /\ Gone # {}
+    /\ phase' = PhaseAfterReap
+    /\ held' = HeldAfterReap
+    /\ UNCHANGED <<alive, cmd, ticket, daemons, pressure>>
+
+Daemon ==
+    /\ daemons' \in (0..MaxDaemon) \ {daemons}
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, pressure>>
+
+Spike ==
+    /\ pressure = "normal"
+    /\ pressure' = "warning"
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons>>
+
+Relieve ==
+    /\ pressure = "warning"
+    /\ pressure' = "normal"
+    /\ UNCHANGED <<phase, alive, cmd, held, ticket, daemons>>
+
+Progress ==
+    \/ \E s \in Seats : Admit(s) \/ Spawn(s) \/ End(s) \/ Leave(s)
+    \/ \E s \in Seats, r \in Resources : Grab(s, r)
+    \/ Reap
+
+Next ==
+    \/ Progress
+    \/ \E s \in Seats : Arrive(s) \/ Crash(s)
+    \/ Daemon \/ Spike \/ Relieve
+
+Fairness ==
+    /\ \A s \in Seats : WF_vars(Spawn(s)) /\ WF_vars(End(s)) /\ WF_vars(Leave(s))
+    /\ \A s \in Seats : SF_vars(Admit(s))
+    /\ \A s \in Seats, r \in Resources : SF_vars(Grab(s, r))
+    /\ WF_vars(Reap)
+    /\ WF_vars(Relieve)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+WithinBudget ==
+    Cardinality(Holders("mem")) <= 1 \/ SumCost(Holders("mem")) <= Budget
+
+DeviceExclusive == Cardinality(Holders("dev")) <= 1
+
+FifoOrder ==
+    \A s, t \in LiveRecords :
+        phase[s] = "seated" /\ phase[t] = "waiting" => ticket[s] < ticket[t]
+
+RunningCommandHoldsSeat ==
+    \A s \in Seats : cmd[s] = "running" => s \in LiveRecords /\ phase[s] = "seated"
+
+DeadlockFree ==
+    pressure = "normal" /\ Waiters # {} => ENABLED Progress
+
+WaiterAdmitted ==
+    \A s \in Seats : s \in Waiters ~> (phase[s] = "seated" \/ ~alive[s])
+
+DeadRecordReclaimed ==
+    \A s \in Seats : s \in Gone ~> s \notin Records
+
+=============================================================================
