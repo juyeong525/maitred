@@ -51,3 +51,12 @@ fn version_prints_name_and_version() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(text(out.stdout).trim_end(), "maitred 0.1.0");
 }
+
+#[test]
+fn clean_costs_cannot_be_combined_with_root_or_cap() {
+    for extra in [["--root", "/"], ["--cap", "gradle=1G"]] {
+        let mut args = vec!["clean", "--costs"];
+        args.extend(extra);
+        assert_eq!(maitred(&args).status.code(), Some(2), "{args:?}");
+    }
+}

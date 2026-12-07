@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::size;
 
-const GIB: u64 = 1 << 30;
+const DEFAULTS: &str = include_str!("defaults.conf");
 
 pub struct Config {
     path: PathBuf,
@@ -22,24 +22,26 @@ impl Config {
             Err(err) => return Err(format!("{}: {err}", path.display())),
         };
         let mut config = Self {
-            path,
-            usual_apps: 8 * GIB,
-            headroom: 2 * GIB,
-            costs: BTreeMap::from([
-                ("ios-build".to_owned(), 4 * GIB),
-                ("gradle-build".to_owned(), 10 * GIB),
-            ]),
+            path: PathBuf::new(),
+            usual_apps: 0,
+            headroom: 0,
+            costs: BTreeMap::new(),
         };
+        config.read(DEFAULTS, Path::new("defaults.conf"))?;
+        config.read(&text, &path)?;
+        Ok(Self { path, ..config })
+    }
+
+    fn read(&mut self, text: &str, origin: &Path) -> Result<(), String> {
         for (index, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            config
-                .set(line)
-                .map_err(|err| format!("{}:{}: {err}", config.path.display(), index + 1))?;
+            self.set(line)
+                .map_err(|err| format!("{}:{}: {err}", origin.display(), index + 1))?;
         }
-        Ok(config)
+        Ok(())
     }
 
     fn set(&mut self, line: &str) -> Result<(), String> {
