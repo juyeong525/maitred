@@ -59,7 +59,13 @@ case "$1 $2" in
     echo "$3" >> "$T/booted"
     exit 0 ;;
 "simctl shutdown")
+    trap 'echo "ended $*" >> "$T/calls"' EXIT
     slow
+    if [ -e "$T/slow-shutdown" ]; then
+        delay=$(/bin/cat "$T/slow-shutdown")
+        /bin/rm -f "$T/slow-shutdown"
+        /bin/sleep "$delay"
+    fi
     if [ -e "$T/stuck" ]; then
         echo "An error was encountered processing the command (code=164)" >&2
         exit 164
@@ -70,6 +76,8 @@ case "$1 $2" in
     fi
     /usr/bin/grep -vx "$3" "$T/booted" > "$T/booted.new"
     /bin/mv "$T/booted.new" "$T/booted"
+    echo "off $3" >> "$T/calls"
+    [ ! -e "$T/hang" ] || /bin/sleep 60
     exit 0 ;;
 esac
 exit 64"#;
@@ -1922,7 +1930,7 @@ fn two_sweeps_at_once_shut_a_simulator_down_once() {
 }
 
 #[test]
-fn a_simulator_that_never_shuts_down_blocks_no_seat_and_is_given_up_after_three_tries() {
+fn a_simulator_that_never_shuts_down_blocks_no_seat_and_counts_until_a_sweep_sees_it_off() {
     let sandbox = simulators("sim-stuck");
     borrow(&sandbox);
     sandbox.set("idle = 0s");
@@ -1945,13 +1953,187 @@ fn a_simulator_that_never_shuts_down_blocks_no_seat_and_is_given_up_after_three_
     });
     assert!(given_up, "{warning}");
     assert!(warning.contains(SIM), "{warning}");
+    let tried_three_times = || {
+        assert_eq!(
+            sandbox.shutdowns().len(),
+            3,
+            "{}",
+            sandbox.read("tools/calls")
+        );
+    };
+    tried_three_times();
+    assert_eq!(sandbox.lines("tools/booted"), [SIM]);
+    let report = sandbox.report();
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
     assert_eq!(
-        sandbox.shutdowns().len(),
-        3,
+        field(&devices[0], "managed").to_string(),
+        "false",
+        "{report}"
+    );
+    assert_eq!(uint(&devices[0], "tries"), 3, "{report}");
+    assert_eq!(uint(&report, "used"), 2 * GIB, "{report}");
+    let status = sandbox.status();
+    assert!(
+        status
+            .lines()
+            .any(|line| line.contains(SIM) && line.contains("관리 중단, 켜져 있음")),
+        "{status}"
+    );
+
+    sandbox.set("cost.big = 2G");
+    let mut holder = sandbox.seat("holder", "job", &held("holder"));
+    assert!(
+        eventually(|| sandbox.started() == ["user", "holder"]),
+        "{}",
+        holder.stderr()
+    );
+    let mut big = sandbox.seat("big", "big", "echo start big >> trace");
+    assert!(
+        eventually(|| reason(&big).is_some_and(|wait| wait.contains("예산 부족"))),
+        "{}",
+        big.stderr()
+    );
+    assert!(never(|| sandbox.started().len() > 2));
+    tried_three_times();
+
+    sandbox.write("tools/booted", &[]);
+    assert_eq!(big.exit_code(), Some(0), "{}", big.stderr());
+    assert_eq!(sandbox.started(), ["user", "holder", "big"]);
+    assert!(list(&sandbox.report(), "devices").is_empty());
+    tried_three_times();
+    sandbox.release("holder");
+    assert_eq!(holder.exit_code(), Some(0), "{}", holder.stderr());
+}
+
+fn a_seat_gets_the_simulator_only_after_its_shutdown_ended(sandbox: &Sandbox) {
+    let script = format!("{}; {}", boot(SIM), held("next"));
+    let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
+    assert!(
+        within(SLOW, || reason(&next)
+            .is_some_and(|wait| wait.contains("끄는 중"))),
+        "{}",
+        next.stderr()
+    );
+    assert!(
+        within(SLOW, || sandbox.started() == ["next"]),
+        "{}",
+        next.stderr()
+    );
+    let calls = sandbox.lines("tools/calls");
+    let booted = format!("simctl boot {SIM}");
+    let handed = calls
+        .iter()
+        .rposition(|call| *call == booted)
+        .expect("next booted the simulator");
+    let count = |prefix: &str| {
+        calls[..handed]
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
+    };
+    assert_eq!(
+        count("simctl shutdown"),
+        count("ended simctl shutdown"),
+        "a shutdown still ran when next got the simulator:\n{}",
+        calls.join("\n")
+    );
+
+    sandbox.release("next");
+    assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
+    let calls = sandbox.lines("tools/calls");
+    assert!(
+        calls[handed..]
+            .iter()
+            .all(|call| !call.starts_with("simctl shutdown") && !call.starts_with("off ")),
+        "{}",
+        calls.join("\n")
+    );
+    assert_eq!(sandbox.lines("tools/booted"), [SIM]);
+    let report = sandbox.report();
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert_eq!(
+        field(&devices[0], "managed").to_string(),
+        "true",
+        "{report}"
+    );
+}
+
+fn a_sweep_dying_mid_shutdown(signal: &str) {
+    let sandbox = simulators(&format!("sim-orphan{signal}"));
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/slow-shutdown", &["3"]);
+    let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
         "{}",
         sandbox.read("tools/calls")
     );
-    assert!(list(&sandbox.report(), "devices").is_empty());
+    assert!(kill(signal, &sweep.0.id().to_string()));
+    sweep.0.wait().expect("wait for maitred clean");
+    a_seat_gets_the_simulator_only_after_its_shutdown_ended(&sandbox);
+}
+
+#[test]
+fn a_sweep_terminated_mid_shutdown_hands_the_simulator_over_only_after_its_tool() {
+    a_sweep_dying_mid_shutdown("-TERM");
+}
+
+#[test]
+fn a_sweep_killed_mid_shutdown_hands_the_simulator_over_only_after_its_tool() {
+    a_sweep_dying_mid_shutdown("-KILL");
+}
+
+#[test]
+fn a_build_seat_terminated_mid_shutdown_hands_the_simulator_over_only_after_its_tool() {
+    let sandbox = simulators("sim-orphan-seat");
+    sandbox.write("tools/slow-shutdown", &["3"]);
+    let mut build = sandbox.seat_on("build", SIM, "ios-build", &boot(SIM));
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
+        "{}",
+        build.stderr()
+    );
+    assert!(kill("-TERM", &build.pid()));
+    build.wait(LIMIT).expect("the build seat ends");
+    a_seat_gets_the_simulator_only_after_its_shutdown_ended(&sandbox);
+}
+
+#[test]
+fn a_shutdown_that_outlives_the_tool_timeout_is_read_back_before_a_seat_gets_the_simulator() {
+    let sandbox = simulators("sim-timeout");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/hang", &["1"]);
+    let sweep = sandbox.cleaner(true).spawn().expect("run maitred clean");
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    let script = format!("{}; {}", boot(SIM), held("next"));
+    let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
+    assert!(
+        within(SLOW, || reason(&next)
+            .is_some_and(|wait| wait.contains("끄는 중"))),
+        "{}",
+        next.stderr()
+    );
+    let out = sweep.wait_with_output().expect("wait for maitred clean");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains(&format!("{SIM}를 껐습니다")), "{stdout}");
+
+    assert!(
+        within(SLOW, || sandbox.started() == ["next"]),
+        "{}",
+        next.stderr()
+    );
+    sandbox.release("next");
+    assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
     assert_eq!(sandbox.lines("tools/booted"), [SIM]);
 }
 
