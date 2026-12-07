@@ -155,7 +155,7 @@ fn ios_device(entry: &Json) -> Option<Device> {
         ]
         .map(|path| text(entry, &path)),
     };
-    if reality != Some("physical") || state == Some("unavailable") {
+    if reality != Some("physical") || state != Some("connected") {
         return None;
     }
     Some(Device {

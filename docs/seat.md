@@ -102,7 +102,7 @@ maitred seat --device <adb 시리얼> gradle-build -- ./gradlew connectedDebugAn
 
 `--device`를 준 seat만 실기기를 찾는다. 그래서 xcrun이나 adb가 없는 맥에서도 `--device` 없는 seat는 그대로 돈다.
 
-- iOS는 `xcrun devicectl list devices --json-output`의 목록에서 `reality`가 `physical`이고 연결 상태가 `unavailable`이 아닌 기기만 본다. 지금 devicectl은 시뮬레이터도 같은 목록에 넣는다. 페어링만 되어 있고 연결되지 않은 기기는 `unavailable`이다. 새 `properties` 사전을 먼저 읽고, 없으면 예전 Xcode의 키(`hardwareProperties`, `connectionProperties`)를 읽는다.
+- iOS는 `xcrun devicectl list devices --json-output`의 목록에서 `reality`가 `physical`이고 연결 상태가 `connected`인 기기만 본다. 지금 devicectl은 시뮬레이터도 같은 목록에 넣는다. 연결 상태는 `connected`, `disconnected`, `unavailable` 중 하나다. 페어링만 되어 있고 터널이 열리지 않은 기기는 `disconnected`이고, devicectl 표에는 `available (paired)`로 나온다. Wi-Fi로 페어링된 Apple Watch가 그 예다. 이런 기기는 Xcode나 devicectl이 터널을 열어 `connected`가 된 뒤에 잡힌다. 새 `properties` 사전을 먼저 읽고, 없으면 예전 Xcode의 키(`hardwareProperties`, `connectionProperties`)를 읽는다.
 - Android는 `adb devices -l`에서 상태가 `device`인 줄만 본다. `unauthorized`, `offline` 기기와 `emulator-`로 시작하는 에뮬레이터는 뺀다. adb는 PATH, `$ANDROID_HOME/platform-tools`, `~/Library/Android/sdk/platform-tools` 순서로 찾는다. `./gradlew connectedAndroidTest`는 PATH에 adb가 없어도 돌기 때문이다.
 
 iOS를 먼저 찾고, 거기 없을 때만 adb를 부른다. `adb devices`는 adb 서버를 띄우기도 해서 iOS 기기에는 부르지 않는다.
