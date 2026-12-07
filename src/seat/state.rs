@@ -6,11 +6,17 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use super::costs::Costs;
+use super::device::{Device, Form};
 use crate::memory::ProcessId;
+
+pub struct Held {
+    pub device: Device,
+    pub memory: u64,
+}
 
 pub struct Bundle {
     pub memory: u64,
-    pub device: Option<String>,
+    pub device: Option<Held>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,7 +25,7 @@ pub enum State {
     Seated,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Kind {
     pub project: String,
     pub task: String,
@@ -76,9 +82,17 @@ impl Seat {
             "seated" => State::Seated,
             _ => return None,
         };
-        let group = match (fields.get("group_pid"), fields.get("group_start")) {
-            (None, None) => None,
-            _ => Some(fields.id("group_pid", "group_start")?),
+        let device = match fields.get("device") {
+            None => None,
+            Some(id) => Some(Held {
+                device: Device {
+                    form: fields
+                        .get("device_type")
+                        .map_or(Some(Form::Physical), Form::parse)?,
+                    id: id.to_owned(),
+                },
+                memory: fields.optional("device_memory")?.unwrap_or(0),
+            }),
         };
         Some(Self {
             id: fields.id("pid", "start")?,
@@ -87,12 +101,12 @@ impl Seat {
             kind: fields.kind()?,
             bundle: Bundle {
                 memory: fields.number("memory")?,
-                device: fields.get("device").map(str::to_owned),
+                device,
             },
             since: fields.number("since")?,
             dir: fields.get("dir")?.to_owned(),
             cmd: fields.get("cmd")?.to_owned(),
-            group,
+            group: fields.optional_id("group_pid", "group_start")?,
         })
     }
 
@@ -113,14 +127,22 @@ impl Seat {
             ("dir", self.dir.clone()),
             ("cmd", self.cmd.clone()),
         ];
-        if let Some(device) = &self.bundle.device {
-            pairs.push(("device", device.clone()));
+        if let Some(held) = &self.bundle.device {
+            pairs.push(("device", held.device.id.clone()));
+            if held.device.form != Form::Physical {
+                pairs.push(("device_type", held.device.form.as_str().to_owned()));
+                pairs.push(("device_memory", held.memory.to_string()));
+            }
         }
         if let Some(group) = self.group {
             pairs.push(("group_pid", group.pid.to_string()));
             pairs.push(("group_start", group.start.to_string()));
         }
         render(&pairs)
+    }
+
+    pub fn device(&self) -> Option<&Device> {
+        self.bundle.device.as_ref().map(|held| &held.device)
     }
 
     fn live(&self) -> bool {
@@ -167,11 +189,25 @@ impl<'a> Fields<'a> {
         self.get(key)?.parse().ok()
     }
 
+    fn optional<T: FromStr>(&self, key: &str) -> Option<Option<T>> {
+        match self.get(key) {
+            None => Some(None),
+            Some(_) => self.number(key).map(Some),
+        }
+    }
+
     fn id(&self, pid: &str, start: &str) -> Option<ProcessId> {
         Some(ProcessId {
             pid: self.number(pid)?,
             start: self.number(start)?,
         })
+    }
+
+    fn optional_id(&self, pid: &str, start: &str) -> Option<Option<ProcessId>> {
+        match (self.get(pid), self.get(start)) {
+            (None, None) => Some(None),
+            _ => self.id(pid, start).map(Some),
+        }
     }
 
     fn kind(&self) -> Option<Kind> {

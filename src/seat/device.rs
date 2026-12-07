@@ -9,47 +9,131 @@ use std::process::{self, Command, Stdio};
 use super::state::StateDir;
 use crate::json::Json;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Physical,
+    Simulator,
+    Emulator,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Device {
+    pub form: Form,
+    pub id: String,
+}
+
+pub struct Tools {
+    xcrun: Vec<PathBuf>,
+    adb: Vec<PathBuf>,
+    emulator: Vec<PathBuf>,
+}
+
 #[derive(Clone, Copy)]
 enum Platform {
     Ios,
     Android,
 }
 
-struct Device {
+struct Connected {
     platform: Platform,
     id: String,
     alias: Option<String>,
     name: String,
 }
 
-struct Tools {
-    xcrun: Vec<PathBuf>,
-    adb: Vec<PathBuf>,
+struct Simulator {
+    udid: String,
+    available: bool,
 }
 
-pub fn find(requested: &str, dir: &StateDir) -> Result<String, String> {
-    let tools = Tools::locate(dir);
+impl Form {
+    pub fn row(self) -> Option<&'static str> {
+        match self {
+            Self::Physical => None,
+            Self::Simulator => Some("ios-sim"),
+            Self::Emulator => Some("android-emu"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::Simulator => "simulator",
+            Self::Emulator => "emulator",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Physical, Self::Simulator, Self::Emulator]
+            .into_iter()
+            .find(|form| form.as_str() == text)
+    }
+}
+
+pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
+    let found = |form| Device {
+        form,
+        id: requested.to_owned(),
+    };
     let mut connected = Vec::new();
     let mut notes = Vec::new();
-    for platform in [Platform::Ios, Platform::Android] {
-        match platform.connected(&tools) {
-            Ok(devices) => {
-                if let Some(device) = devices.iter().find(|device| device.answers(requested)) {
-                    return Ok(device.id.clone());
-                }
-                connected.extend(devices);
+    match ios(&tools.xcrun) {
+        Ok(phones) => {
+            if let Some(phone) = phones.iter().find(|phone| phone.answers(requested)) {
+                return Ok(Device {
+                    form: Form::Physical,
+                    id: phone.id.clone(),
+                });
             }
-            Err(problem) => notes.push(format!(
-                "{} 기기를 확인하지 못했습니다: {problem}",
-                platform.as_str()
-            )),
+            connected.extend(phones);
         }
+        Err(problem) => notes.push(note("iOS 기기", &problem)),
+    }
+    match simulators(&tools.xcrun) {
+        Ok(sims)
+            if sims
+                .iter()
+                .any(|sim| sim.udid == requested && sim.available) =>
+        {
+            return Ok(found(Form::Simulator));
+        }
+        Ok(_) => {}
+        Err(problem) => notes.push(note("iOS 시뮬레이터", &problem)),
+    }
+    match attached(&tools.adb) {
+        Ok(text) => {
+            let phones: Vec<Connected> = listed(&text).filter_map(android_device).collect();
+            if phones.iter().any(|phone| phone.answers(requested)) {
+                return Ok(found(Form::Physical));
+            }
+            connected.extend(phones);
+            if listed(&text)
+                .filter_map(emulator_serial)
+                .any(|serial| serial == requested)
+                && let Some(avd) = avd_name(&tools.adb, requested)
+            {
+                return Ok(Device {
+                    form: Form::Emulator,
+                    id: avd,
+                });
+            }
+        }
+        Err(problem) => notes.push(note("Android 기기", &problem)),
+    }
+    match avds(&tools.emulator) {
+        Ok(avds) if avds.iter().any(|avd| avd == requested) => return Ok(found(Form::Emulator)),
+        Ok(_) => {}
+        Err(problem) => notes.push(note("Android 에뮬레이터", &problem)),
     }
     Err(unknown(requested, &connected, &notes))
 }
 
-fn unknown(requested: &str, connected: &[Device], notes: &[String]) -> String {
-    let mut lines = vec![format!("연결된 실기기에서 찾지 못한 기기: {requested}")];
+fn note(what: &str, problem: &str) -> String {
+    format!("{what}를 확인하지 못했습니다: {problem}")
+}
+
+fn unknown(requested: &str, connected: &[Connected], notes: &[String]) -> String {
+    let mut lines = vec![format!("찾지 못한 기기: {requested}")];
     if connected.is_empty() {
         lines.push("연결된 실기기 없음".to_owned());
     } else {
@@ -65,7 +149,7 @@ fn unknown(requested: &str, connected: &[Device], notes: &[String]) -> String {
     }
     lines.extend(notes.iter().map(|note| format!("참고: {note}")));
     lines.push(
-        "iOS는 UDID, Android는 adb 시리얼로 지정합니다. 시뮬레이터와 에뮬레이터는 --device로 잡지 않습니다"
+        "실기기는 iOS UDID나 adb 시리얼, 시뮬레이터는 UDID(xcrun simctl list devices), 에뮬레이터는 AVD 이름(emulator -list-avds)으로 지정합니다"
             .to_owned(),
     );
     lines.join("\n")
@@ -78,23 +162,16 @@ impl Platform {
             Self::Android => "Android",
         }
     }
-
-    fn connected(self, tools: &Tools) -> Result<Vec<Device>, String> {
-        match self {
-            Self::Ios => ios(&tools.xcrun),
-            Self::Android => android(&tools.adb),
-        }
-    }
 }
 
-impl Device {
+impl Connected {
     fn answers(&self, requested: &str) -> bool {
         self.id == requested || self.alias.as_deref() == Some(requested)
     }
 }
 
 impl Tools {
-    fn locate(dir: &StateDir) -> Self {
+    pub fn locate(dir: &StateDir) -> Self {
         if let Some(root) =
             env::var_os("MAITRED_DEVICE_TOOLS").filter(|root| dir.overridden && !root.is_empty())
         {
@@ -102,27 +179,31 @@ impl Tools {
             return Self {
                 xcrun: vec![root.join("xcrun")],
                 adb: vec![root.join("adb")],
+                emulator: vec![root.join("emulator")],
             };
         }
-        let sdks = [
+        let sdks: Vec<PathBuf> = [
             env::var_os("ANDROID_HOME").map(PathBuf::from),
             env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Android/sdk")),
-        ];
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|sdk| sdk.is_absolute())
+        .collect();
+        let sdk = |dir: &str, tool: &str| {
+            iter::once(PathBuf::from(tool))
+                .chain(sdks.iter().map(|sdk| sdk.join(dir).join(tool)))
+                .collect()
+        };
         Self {
             xcrun: vec![PathBuf::from("xcrun")],
-            adb: iter::once(PathBuf::from("adb"))
-                .chain(
-                    sdks.into_iter()
-                        .flatten()
-                        .filter(|sdk| sdk.is_absolute())
-                        .map(|sdk| sdk.join("platform-tools/adb")),
-                )
-                .collect(),
+            adb: sdk("platform-tools", "adb"),
+            emulator: sdk("emulator", "emulator"),
         }
     }
 }
 
-fn ios(xcrun: &[PathBuf]) -> Result<Vec<Device>, String> {
+fn ios(xcrun: &[PathBuf]) -> Result<Vec<Connected>, String> {
     let path = env::temp_dir().join(format!("maitred-devicectl-{}.json", process::id()));
     let mut args = ["devicectl", "list", "devices", "--quiet", "--json-output"]
         .map(OsStr::new)
@@ -138,7 +219,7 @@ fn ios(xcrun: &[PathBuf]) -> Result<Vec<Device>, String> {
     Ok(entries.iter().filter_map(ios_device).collect())
 }
 
-fn ios_device(entry: &Json) -> Option<Device> {
+fn ios_device(entry: &Json) -> Option<Connected> {
     let [reality, udid, state, name] = match entry.get("properties") {
         Some(properties) => [
             ["hardware", "reality"],
@@ -158,7 +239,7 @@ fn ios_device(entry: &Json) -> Option<Device> {
     if reality != Some("physical") || state != Some("connected") {
         return None;
     }
-    Some(Device {
+    Some(Connected {
         platform: Platform::Ios,
         id: udid?.to_owned(),
         alias: text(entry, &["identifier"]).map(str::to_owned),
@@ -172,24 +253,49 @@ fn text<'a>(json: &'a Json, path: &[&str]) -> Option<&'a str> {
         .as_str()
 }
 
-fn android(adb: &[PathBuf]) -> Result<Vec<Device>, String> {
-    let out = run("adb", adb, &["devices", "-l"].map(OsStr::new))?;
-    let text = String::from_utf8(out).map_err(|_| "adb devices 출력을 읽지 못함")?;
-    Ok(text
-        .lines()
-        .filter(|line| !line.starts_with('*'))
-        .skip(1)
-        .filter_map(android_device)
+fn simulators(xcrun: &[PathBuf]) -> Result<Vec<Simulator>, String> {
+    let out = run(
+        "xcrun",
+        xcrun,
+        &["simctl", "list", "devices", "--json"].map(OsStr::new),
+    )?;
+    let json = String::from_utf8(out)
+        .ok()
+        .and_then(|text| Json::parse(&text));
+    let Some(Json::Object(runtimes)) = json.as_ref().and_then(|json| json.get("devices")) else {
+        return Err("xcrun simctl 출력을 읽지 못함".to_owned());
+    };
+    Ok(runtimes
+        .iter()
+        .filter_map(|(_, list)| list.as_array())
+        .flatten()
+        .filter_map(simulator)
         .collect())
 }
 
-fn android_device(line: &str) -> Option<Device> {
+fn simulator(entry: &Json) -> Option<Simulator> {
+    Some(Simulator {
+        udid: text(entry, &["udid"])?.to_owned(),
+        available: matches!(entry.get("isAvailable"), Some(Json::Scalar(flag)) if flag == "true"),
+    })
+}
+
+fn attached(adb: &[PathBuf]) -> Result<String, String> {
+    let out = run("adb", adb, &["devices", "-l"].map(OsStr::new))?;
+    String::from_utf8(out).map_err(|_| "adb devices 출력을 읽지 못함".to_owned())
+}
+
+fn listed(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|line| !line.starts_with('*')).skip(1)
+}
+
+fn android_device(line: &str) -> Option<Connected> {
     let mut fields = line.split_whitespace();
     let serial = fields.next()?;
     if fields.next()? != "device" || serial.starts_with("emulator-") {
         return None;
     }
-    Some(Device {
+    Some(Connected {
         platform: Platform::Android,
         id: serial.to_owned(),
         alias: None,
@@ -198,6 +304,36 @@ fn android_device(line: &str) -> Option<Device> {
             .unwrap_or_default()
             .to_owned(),
     })
+}
+
+fn emulator_serial(line: &str) -> Option<&str> {
+    line.split_whitespace()
+        .next()
+        .filter(|serial| serial.starts_with("emulator-"))
+}
+
+fn avd_name(adb: &[PathBuf], serial: &str) -> Option<String> {
+    let out = run(
+        "adb",
+        adb,
+        &["-s", serial, "emu", "avd", "name"].map(OsStr::new),
+    )
+    .ok()?;
+    let text = String::from_utf8(out).ok()?;
+    text.lines().next().and_then(avd).map(str::to_owned)
+}
+
+fn avds(emulator: &[PathBuf]) -> Result<Vec<String>, String> {
+    let out = run("emulator", emulator, &["-list-avds"].map(OsStr::new))?;
+    let text = String::from_utf8(out).map_err(|_| "emulator 출력을 읽지 못함")?;
+    Ok(text.lines().filter_map(avd).map(str::to_owned).collect())
+}
+
+fn avd(line: &str) -> Option<&str> {
+    let name = line.trim();
+    let valid =
+        !name.is_empty() && !name.contains(|c: char| c.is_whitespace() || c == '|' || c == '/');
+    valid.then_some(name)
 }
 
 fn run(name: &str, candidates: &[PathBuf], args: &[&OsStr]) -> Result<Vec<u8>, String> {

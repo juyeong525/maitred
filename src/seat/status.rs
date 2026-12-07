@@ -264,11 +264,11 @@ impl Report<'_> {
             .collect();
         let devices: Vec<Json> = seated(self.records)
             .filter_map(|seat| {
-                let id = seat.bundle.device.as_deref()?;
+                let device = seat.device()?;
                 Some(
                     vec![
-                        ("type", "physical".into()),
-                        ("id", id.into()),
+                        ("type", device.form.as_str().into()),
+                        ("id", device.id.as_str().into()),
                         ("task", seat.kind.task.as_str().into()),
                         ("pid", seat.id.pid.into()),
                     ]
@@ -342,7 +342,10 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
         ("project", seat.kind.project.as_str().into()),
         ("dir", seat.dir.as_str().into()),
         ("cmd", seat.cmd.as_str().into()),
-        ("device", seat.bundle.device.as_deref().into()),
+        (
+            "device",
+            seat.device().map(|device| device.id.as_str()).into(),
+        ),
         ("memory", seat.bundle.memory.into()),
         ("pid", seat.id.pid.into()),
         ("since", seat.since.into()),
@@ -351,10 +354,8 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
 }
 
 fn device(seat: &Seat) -> String {
-    seat.bundle
-        .device
-        .as_ref()
-        .map(|id| format!("  기기 {id}"))
+    seat.device()
+        .map(|device| format!("  기기 {}", device.id))
         .unwrap_or_default()
 }
 

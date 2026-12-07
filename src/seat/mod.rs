@@ -20,7 +20,8 @@ use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
 use crate::size;
 use config::Config;
 use costs::Costs;
-use state::{Bundle, Daemon, Kind, Leftover, Locked, Records, Seat, State, StateDir};
+use device::Tools;
+use state::{Bundle, Daemon, Held, Kind, Locked, Records, Seat, State, StateDir};
 pub use status::{queue, status};
 
 const SEAT: &str = "maitred seat:";
@@ -48,7 +49,15 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     let config = Config::load(dir.config())?;
     let default = config.cost(&task)?;
     let forced = forced_pressure(&dir)?;
-    let device = device.map(|id| device::find(id, &dir)).transpose()?;
+    let tools = Tools::locate(&dir);
+    let device = device.map(|id| device::find(id, &tools)).transpose()?;
+    let defaults = (
+        default,
+        match device.as_ref().and_then(|device| device.form.row()) {
+            Some(row) => config.cost(row)?,
+            None => 0,
+        },
+    );
     let total = system_memory()?.total;
     let budget = config.budget(total);
     let machine = machine(total)?;
@@ -63,7 +72,10 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         },
         bundle: Bundle {
             memory: default,
-            device,
+            device: device.map(|device| Held {
+                device,
+                memory: defaults.1,
+            }),
         },
         since: unix_now(),
         dir: env::current_dir()
@@ -86,7 +98,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         .max()
         .unwrap_or(0)
         + 1;
-    seat.bundle.memory = cost(&locked.costs()?, &machine, &seat.kind, default);
+    reserve(&mut seat, &locked.costs()?, &machine, defaults);
     locked.write_seat(&seat)?;
     drop(locked);
 
@@ -100,9 +112,8 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
             drop(locked);
             return exec_nested(&seat, outer, program, rest);
         }
-        let memory = cost(&locked.costs()?, &machine, &seat.kind, default);
-        if memory != seat.bundle.memory || !records.seats.iter().any(|other| other.id == seat.id) {
-            seat.bundle.memory = memory;
+        let changed = reserve(&mut seat, &locked.costs()?, &machine, defaults);
+        if changed || !records.seats.iter().any(|other| other.id == seat.id) {
             locked.write_seat(&seat)?;
         }
         let pressure = match forced {
@@ -179,6 +190,24 @@ fn calibrate(locked: &Locked, machine: &str, kind: &Kind, peak: u64) -> Result<(
         locked.save_costs(&costs)?;
     }
     Ok(())
+}
+
+fn reserve(seat: &mut Seat, costs: &Costs, machine: &str, defaults: (u64, u64)) -> bool {
+    let memory = cost(costs, machine, &seat.kind, defaults.0);
+    let mut changed = memory != seat.bundle.memory;
+    seat.bundle.memory = memory;
+    if let Some(held) = &mut seat.bundle.device
+        && let Some(row) = held.device.form.row()
+    {
+        let kind = Kind {
+            project: seat.kind.project.clone(),
+            task: row.to_owned(),
+        };
+        let memory = cost(costs, machine, &kind, defaults.1);
+        changed |= memory != held.memory;
+        held.memory = memory;
+    }
+    changed
 }
 
 fn cost(costs: &Costs, machine: &str, kind: &Kind, default: u64) -> u64 {
@@ -270,20 +299,18 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
         .filter(|other| other.state == State::Waiting && other.ticket < me.ticket)
         .filter(|other| {
             other
-                .bundle
-                .device
-                .as_deref()
-                .is_none_or(|device| holder_of(records, device).is_none())
+                .device()
+                .is_none_or(|device| holder_of(records, &device.id).is_none())
         })
         .count();
     if ahead > 0 {
         return Err(Wait::Ahead(ahead));
     }
-    if let Some(device) = &me.bundle.device
-        && let Some(holder) = holder_of(records, device)
+    if let Some(device) = me.device()
+        && let Some(holder) = holder_of(records, &device.id)
     {
         return Err(Wait::Device {
-            id: device.clone(),
+            id: device.id.clone(),
             task: holder.kind.task.clone(),
             pid: holder.id.pid,
         });
@@ -296,7 +323,7 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
         return Ok(());
     }
     let used = used(records);
-    let with = usage(&records.leftover, seated.chain([me]));
+    let with = usage(records, seated.chain([me]));
     if with <= budget {
         Ok(())
     } else {
@@ -308,11 +335,8 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
     }
 }
 
-fn holder_of<'a>(records: &'a Records, device: &str) -> Option<&'a Seat> {
-    records
-        .seats
-        .iter()
-        .find(|seat| seat.state == State::Seated && seat.bundle.device.as_deref() == Some(device))
+fn holder_of<'a>(records: &'a Records, id: &str) -> Option<&'a Seat> {
+    seated(records).find(|seat| seat.device().is_some_and(|device| device.id == id))
 }
 
 fn seated(records: &Records) -> impl Iterator<Item = &Seat> {
@@ -323,17 +347,33 @@ fn seated(records: &Records) -> impl Iterator<Item = &Seat> {
 }
 
 fn used(records: &Records) -> u64 {
-    usage(&records.leftover, seated(records))
+    usage(records, seated(records))
 }
 
-fn usage<'a>(leftover: &'a [Leftover], seated: impl Iterator<Item = &'a Seat>) -> u64 {
-    let mut kinds: HashMap<&Kind, (u64, u64)> = HashMap::new();
-    for item in leftover {
-        let footprint = &mut kinds.entry(&item.daemon.kind).or_default().0;
-        *footprint = footprint.saturating_add(item.footprint);
+fn usage<'a>(records: &'a Records, seated: impl Iterator<Item = &'a Seat>) -> u64 {
+    let seated: Vec<&Seat> = seated.collect();
+    let daemons = records.leftover.iter().map(|item| {
+        let kind = &item.daemon.kind;
+        (kind.project.as_str(), kind.task.as_str(), item.footprint)
+    });
+    let devices = seated.iter().filter_map(|seat| {
+        let held = seat.bundle.device.as_ref()?;
+        Some((
+            seat.kind.project.as_str(),
+            held.device.form.row()?,
+            held.memory,
+        ))
+    });
+    let mut kinds: HashMap<(&str, &str), (u64, u64)> = HashMap::new();
+    for (project, task, bytes) in daemons.chain(devices) {
+        let footprint = &mut kinds.entry((project, task)).or_default().0;
+        *footprint = footprint.saturating_add(bytes);
     }
-    for seat in seated {
-        let reserved = &mut kinds.entry(&seat.kind).or_default().1;
+    for seat in &seated {
+        let reserved = &mut kinds
+            .entry((&seat.kind.project, &seat.kind.task))
+            .or_default()
+            .1;
         *reserved = reserved.saturating_add(seat.bundle.memory);
     }
     kinds.values().fold(0, |sum, &(footprint, reserved)| {
@@ -386,10 +426,13 @@ fn exec_nested(
     program: &str,
     rest: &[String],
 ) -> Result<ExitCode, String> {
-    match &seat.bundle.device {
-        Some(id) if outer.bundle.device.as_ref() != Some(id) => Err(format!(
-            "seat 안의 seat는 바깥 seat가 잡은 기기만 쓸 수 있습니다 (요청한 기기: {id}). 바깥 seat에 `--device {id}` 옵션을 붙이세요"
-        )),
+    match seat.device() {
+        Some(device) if outer.device().map(|outer| &outer.id) != Some(&device.id) => {
+            let id = &device.id;
+            Err(format!(
+                "seat 안의 seat는 바깥 seat가 잡은 기기만 쓸 수 있습니다 (요청한 기기: {id}). 바깥 seat에 `--device {id}` 옵션을 붙이세요"
+            ))
+        }
         _ => Ok(exec(program, rest)),
     }
 }
