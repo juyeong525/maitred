@@ -248,6 +248,37 @@ impl StateDir {
             _file: file,
         })
     }
+
+    pub fn read(&self) -> Result<Reader<'_>, String> {
+        let path = self.root.join("lock");
+        let file = match File::open(&path) {
+            Ok(file) => {
+                file.lock_shared().map_err(context(&path))?;
+                Some(file)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(context(&path)(err)),
+        };
+        Ok(Reader {
+            dir: self,
+            _file: file,
+        })
+    }
+}
+
+pub struct Reader<'a> {
+    dir: &'a StateDir,
+    _file: Option<File>,
+}
+
+impl Reader<'_> {
+    pub fn scan(&self) -> Result<Scan, String> {
+        scan(self.dir)
+    }
+
+    pub fn costs(&self) -> Result<Costs, String> {
+        Costs::load(&self.dir.costs())
+    }
 }
 
 pub struct Locked<'a> {

@@ -34,7 +34,11 @@ enum Command {
     /// 기다리는 작업 보기
     Queue,
     /// 예산, 쓰는 중인 자원, 메모리 압력 보기
-    Status,
+    Status {
+        /// 에이전트용 JSON으로 출력
+        #[arg(long)]
+        json: bool,
+    },
     /// 메모리 신호와 명령의 최대 메모리 측정(개발용)
     #[command(hide = true)]
     Measure(measure::Args),
@@ -48,7 +52,7 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Seat { device, task, cmd } => seat::seat(task, device, cmd),
         Command::Queue => seat::queue(),
-        Command::Status => not_implemented("status"),
+        Command::Status { json } => seat::status(json),
         Command::Measure(args) => measure::run(args),
         Command::Setup => not_implemented("setup"),
         Command::Clean(args) => clean::run(args),

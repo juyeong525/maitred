@@ -1,0 +1,356 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::ExitCode;
+
+use super::config::Config;
+use super::costs::Peak;
+use super::state::{Kind, Reason, Records, Scan, Seat, Stale, State, StateDir};
+use super::{
+    Wait, admit, ago, cost, elapsed, forced_pressure, machine, project, seated, system_memory,
+    unix_now, used,
+};
+use crate::json::Json;
+use crate::memory::Pressure;
+use crate::size;
+
+const STATUS: &str = "maitred status:";
+
+pub fn status(json: bool) -> ExitCode {
+    report(json).unwrap_or_else(|err| {
+        eprintln!("{STATUS} {err}");
+        ExitCode::FAILURE
+    })
+}
+
+struct Row<'a> {
+    task: &'a str,
+    cost: Option<u64>,
+    default: Option<u64>,
+    peak: Option<&'a Peak>,
+}
+
+struct Report<'a> {
+    config: &'a Config,
+    total: u64,
+    budget: u64,
+    pressure: Pressure,
+    records: &'a Records,
+    stale: &'a [Stale],
+    waiters: Vec<(&'a Seat, Result<(), Wait>)>,
+    machine: &'a str,
+    project: &'a str,
+    costs: Vec<Row<'a>>,
+    now: u64,
+}
+
+fn report(json: bool) -> Result<ExitCode, String> {
+    let dir = StateDir::locate(STATUS)?;
+    let config = Config::load(dir.config())?;
+    let memory = system_memory()?;
+    let pressure = forced_pressure(&dir)?.unwrap_or(memory.pressure);
+    let budget = config.budget(memory.total);
+    let (scan, costs) = {
+        let reader = dir.read()?;
+        (reader.scan()?, reader.costs()?)
+    };
+    let Scan { records, stale } = scan;
+    let machine = machine(memory.total)?;
+    let project = project()?;
+
+    let mut rows: BTreeMap<&str, (Option<u64>, Option<&Peak>)> = config
+        .tasks()
+        .map(|(task, default)| (task, (Some(default), None)))
+        .collect();
+    for (task, peak) in costs.peaks(&machine, &project) {
+        rows.entry(task).or_default().1 = Some(peak);
+    }
+    let rows = rows
+        .into_iter()
+        .map(|(task, (default, peak))| Row {
+            task,
+            cost: default.map(|default| {
+                let kind = Kind {
+                    project: project.clone(),
+                    task: task.to_owned(),
+                };
+                cost(&costs, &machine, &kind, default)
+            }),
+            default,
+            peak,
+        })
+        .collect();
+
+    let report = Report {
+        config: &config,
+        total: memory.total,
+        budget,
+        pressure,
+        records: &records,
+        stale: &stale,
+        waiters: waiters(&records, pressure, budget),
+        machine: &machine,
+        project: &project,
+        costs: rows,
+        now: unix_now(),
+    };
+    if json {
+        println!("{}", report.json());
+    } else {
+        report.print();
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn waiters(records: &Records, pressure: Pressure, budget: u64) -> Vec<(&Seat, Result<(), Wait>)> {
+    records
+        .seats
+        .iter()
+        .filter(|seat| seat.state == State::Waiting)
+        .map(|seat| (seat, admit(seat, records, pressure, budget)))
+        .collect()
+}
+
+fn print_waiters(waiters: &[(&Seat, Result<(), Wait>)], now: u64) {
+    if waiters.is_empty() {
+        println!("대기 없음");
+        return;
+    }
+    println!("대기 {}개", waiters.len());
+    for (index, (seat, wait)) in waiters.iter().enumerate() {
+        let device = seat
+            .bundle
+            .device
+            .as_ref()
+            .map(|id| format!("  기기 {id}"))
+            .unwrap_or_default();
+        let reason = match wait {
+            Ok(()) => "곧 들어감".to_owned(),
+            Err(wait) => wait.to_string(),
+        };
+        println!(
+            "{:>3}  {}  {}{device}  {}  pid {}  {}  {reason}",
+            index + 1,
+            seat.kind.task,
+            size::human(seat.bundle.memory),
+            elapsed(now.saturating_sub(seat.since)),
+            seat.id.pid,
+            short(&seat.kind.project)
+        );
+    }
+}
+
+impl Report<'_> {
+    fn used(&self) -> u64 {
+        used(self.records)
+    }
+
+    fn print(&self) {
+        let used = self.used();
+        println!(
+            "예산 {} = 메모리 {} - 평소 앱 {} - 여유 {}",
+            size::human(self.budget),
+            size::human(self.total),
+            size::human(self.config.usual_apps),
+            size::human(self.config.headroom)
+        );
+        println!(
+            "사용 {}, 남음 {}, 압력 {}",
+            size::human(used),
+            size::human(self.budget.saturating_sub(used)),
+            self.pressure.as_str()
+        );
+        let seated: Vec<&Seat> = seated(self.records).collect();
+        if seated.is_empty() {
+            println!("앉은 작업 없음");
+        } else {
+            println!("앉은 작업 {}개", seated.len());
+        }
+        for seat in seated {
+            let device = seat
+                .bundle
+                .device
+                .as_ref()
+                .map(|id| format!("  기기 {id}"))
+                .unwrap_or_default();
+            println!(
+                "  {}  {}  {}  pid {}  {}{device}",
+                seat.kind.task,
+                size::human(seat.bundle.memory),
+                elapsed(self.now.saturating_sub(seat.since)),
+                seat.id.pid,
+                short(&seat.kind.project)
+            );
+        }
+        print_waiters(&self.waiters, self.now);
+        let leftover = &self.records.leftover;
+        if !leftover.is_empty() {
+            println!("남은 데몬 {}개", leftover.len());
+        }
+        for item in leftover {
+            println!(
+                "  {}  {}  pid {}  {}  {}",
+                item.daemon.name,
+                size::human(item.footprint),
+                item.daemon.id.pid,
+                item.daemon.kind.task,
+                short(&item.daemon.kind.project)
+            );
+        }
+        println!("비용 ({})", short(self.project));
+        for row in &self.costs {
+            let cost = row.cost.map_or("모르는 작업".to_owned(), size::human);
+            let peak = row.peak.map_or("기록 없음".to_owned(), |peak| {
+                format!(
+                    "기록 {}, {}",
+                    size::human(peak.bytes),
+                    ago(self.now.saturating_sub(peak.at))
+                )
+            });
+            println!("  {}  {cost}  {peak}", row.task);
+        }
+        if !self.stale.is_empty() {
+            println!("회수할 기록 {}개 (다음 seat가 지움)", self.stale.len());
+        }
+        for stale in self.stale {
+            let reason = match stale.reason {
+                Reason::Dead => "죽음",
+                Reason::Unreadable => "읽을 수 없음",
+            };
+            println!("  {}  {reason}", stale.path.display());
+        }
+    }
+
+    fn json(&self) -> Json {
+        let used = self.used();
+        let seats: Vec<Json> = seated(self.records)
+            .map(|seat| seat_json(seat, self.now).into())
+            .collect();
+        let waiting: Vec<Json> = self
+            .waiters
+            .iter()
+            .enumerate()
+            .map(|(index, (seat, wait))| {
+                let mut pairs = seat_json(seat, self.now);
+                pairs.push(("position", (index as u64 + 1).into()));
+                pairs.push(("blocked_by", wait.as_ref().err().map(Wait::label).into()));
+                pairs.push((
+                    "reason",
+                    wait.as_ref().err().map(ToString::to_string).into(),
+                ));
+                pairs.into()
+            })
+            .collect();
+        let daemons: Vec<Json> = self
+            .records
+            .leftover
+            .iter()
+            .map(|item| {
+                vec![
+                    ("pid", item.daemon.id.pid.into()),
+                    ("name", item.daemon.name.as_str().into()),
+                    ("project", item.daemon.kind.project.as_str().into()),
+                    ("task", item.daemon.kind.task.as_str().into()),
+                    ("footprint", item.footprint.into()),
+                ]
+                .into()
+            })
+            .collect();
+        let devices: Vec<Json> = seated(self.records)
+            .filter_map(|seat| {
+                let id = seat.bundle.device.as_deref()?;
+                Some(
+                    vec![
+                        ("type", "physical".into()),
+                        ("id", id.into()),
+                        ("task", seat.kind.task.as_str().into()),
+                        ("pid", seat.id.pid.into()),
+                    ]
+                    .into(),
+                )
+            })
+            .collect();
+        let tasks: Vec<Json> = self
+            .costs
+            .iter()
+            .map(|row| {
+                vec![
+                    ("task", row.task.into()),
+                    ("cost", row.cost.into()),
+                    ("default", row.default.into()),
+                    ("peak", row.peak.map(|peak| peak.bytes).into()),
+                    ("peak_at", row.peak.map(|peak| peak.at).into()),
+                    (
+                        "peak_age",
+                        row.peak.map(|peak| self.now.saturating_sub(peak.at)).into(),
+                    ),
+                ]
+                .into()
+            })
+            .collect();
+        let stale: Vec<Json> = self
+            .stale
+            .iter()
+            .map(|stale| {
+                let reason = match stale.reason {
+                    Reason::Dead => "dead",
+                    Reason::Unreadable => "unreadable",
+                };
+                vec![
+                    ("path", stale.path.display().to_string().into()),
+                    ("reason", reason.into()),
+                ]
+                .into()
+            })
+            .collect();
+        vec![
+            ("total", self.total.into()),
+            ("usual_apps", self.config.usual_apps.into()),
+            ("headroom", self.config.headroom.into()),
+            ("budget", self.budget.into()),
+            ("used", used.into()),
+            ("free", self.budget.saturating_sub(used).into()),
+            ("pressure", self.pressure.as_str().into()),
+            ("seated", seats.into()),
+            ("waiting", waiting.into()),
+            ("daemons", daemons.into()),
+            ("devices", devices.into()),
+            (
+                "costs",
+                vec![
+                    ("machine", self.machine.into()),
+                    ("project", self.project.into()),
+                    ("tasks", tasks.into()),
+                ]
+                .into(),
+            ),
+            ("stale", stale.into()),
+        ]
+        .into()
+    }
+}
+
+fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
+    vec![
+        ("task", seat.kind.task.as_str().into()),
+        ("project", seat.kind.project.as_str().into()),
+        ("dir", seat.dir.as_str().into()),
+        ("cmd", seat.cmd.as_str().into()),
+        ("device", seat.bundle.device.as_deref().into()),
+        ("memory", seat.bundle.memory.into()),
+        ("pid", seat.id.pid.into()),
+        ("since", seat.since.into()),
+        ("age", now.saturating_sub(seat.since).into()),
+    ]
+}
+
+fn short(project: &str) -> &str {
+    let path = Path::new(project);
+    let path = if path.ends_with(".git") {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(project)
+}

@@ -45,6 +45,13 @@ impl Costs {
         self.blocks[index].peaks.get(&kind.task)
     }
 
+    pub fn peaks(&self, device: &str, project: &str) -> impl Iterator<Item = (&str, &Peak)> {
+        self.position(device, project)
+            .into_iter()
+            .flat_map(|index| &self.blocks[index].peaks)
+            .map(|(task, peak)| (task.as_str(), peak))
+    }
+
     pub fn raise(&mut self, device: &str, kind: &Kind, bytes: u64, at: u64) -> bool {
         let index = self.position(device, &kind.project).unwrap_or_else(|| {
             self.blocks.push(Block {

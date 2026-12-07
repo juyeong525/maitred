@@ -2,6 +2,7 @@ mod config;
 mod costs;
 mod device;
 mod state;
+mod status;
 
 use std::collections::HashMap;
 use std::env;
@@ -20,6 +21,7 @@ use crate::size;
 use config::Config;
 use costs::Costs;
 use state::{Bundle, Daemon, Kind, Leftover, Locked, Records, Seat, State, StateDir};
+pub use status::status;
 
 const SEAT: &str = "maitred seat:";
 const QUEUE: &str = "maitred queue:";
@@ -249,12 +251,17 @@ fn recorded_costs(delete: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn ago(seconds: u64) -> String {
+fn elapsed(seconds: u64) -> String {
     match seconds {
-        ..3600 => format!("{}분 전", seconds / 60),
-        3600..86400 => format!("{}시간 전", seconds / 3600),
-        _ => format!("{}일 전", seconds / 86400),
+        ..60 => format!("{seconds}초"),
+        60..3600 => format!("{}분", seconds / 60),
+        3600..86400 => format!("{}시간", seconds / 3600),
+        _ => format!("{}일", seconds / 86400),
     }
+}
+
+fn ago(seconds: u64) -> String {
+    format!("{} 전", elapsed(seconds))
 }
 
 enum Wait {
@@ -342,6 +349,17 @@ fn usage<'a>(leftover: &'a [Leftover], seated: impl Iterator<Item = &'a Seat>) -
     })
 }
 
+impl Wait {
+    fn label(&self) -> &'static str {
+        match self {
+            Wait::Ahead(_) => "ahead",
+            Wait::Device { .. } => "device",
+            Wait::Pressure(_) => "pressure",
+            Wait::Budget { .. } => "budget",
+        }
+    }
+}
+
 impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
@@ -417,7 +435,7 @@ fn unix_now() -> u64 {
 
 fn list() -> Result<ExitCode, String> {
     let dir = StateDir::locate(QUEUE)?;
-    let records = dir.lock()?.load()?;
+    let records = dir.read()?.scan()?.records;
     let waiting: Vec<&Seat> = records
         .seats
         .iter()
