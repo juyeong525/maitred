@@ -59,15 +59,19 @@ fn held(name: &str) -> String {
     )
 }
 
-fn waiting(queue: &str) -> Vec<&str> {
+fn sizes(queue: &str) -> Vec<(&str, &str)> {
     queue
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             fields.next()?.parse::<usize>().ok()?;
-            fields.next()
+            Some((fields.next()?, fields.next()?))
         })
         .collect()
+}
+
+fn waiting(queue: &str) -> Vec<&str> {
+    sizes(queue).into_iter().map(|(task, _)| task).collect()
 }
 
 struct Occupancy {
@@ -80,16 +84,21 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(name: &str, budget: u64, costs: &[(&str, u64)]) -> Self {
+    fn bare(name: &str) -> Self {
         let dir = env::temp_dir().join(format!("maitred-seat-{}-{name}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
+        Self { dir }
+    }
+
+    fn new(name: &str, budget: u64, costs: &[(&str, u64)]) -> Self {
+        let sandbox = Self::bare(name);
         let mut config = format!("headroom = 0\nusual_apps = {}\n", memsize() - budget * GIB);
         for (task, cost) in costs {
             config += &format!("cost.{task} = {cost}G\n");
         }
-        fs::write(dir.join("config"), config).expect("write config");
-        Self { dir }
+        fs::write(sandbox.path("config"), config).expect("write config");
+        sandbox
     }
 
     fn seat(&self, name: &str, task: &str, script: &str) -> Seat {
@@ -472,4 +481,36 @@ fn pressure_override_is_ignored_in_the_default_state_dir() {
         "{}",
         seat.stderr()
     );
+}
+
+#[test]
+fn built_in_costs_cover_the_four_first_release_tasks() {
+    let sandbox = Sandbox::bare("defaults");
+    let tasks = ["ios-build", "gradle-build", "ios-sim", "android-emu"];
+    let mut waiters = Vec::new();
+    for task in tasks {
+        waiters.push(sandbox.seat_with(
+            task,
+            task,
+            &format!("echo start {task} >> trace"),
+            |command| {
+                command.env("MAITRED_PRESSURE", "warning");
+            },
+        ));
+        assert!(
+            eventually(|| waiting(&sandbox.queue()).contains(&task)),
+            "{}",
+            waiters[waiters.len() - 1].stderr()
+        );
+    }
+    assert_eq!(
+        sizes(&sandbox.queue()),
+        [
+            ("ios-build", "4.0G"),
+            ("gradle-build", "10.0G"),
+            ("ios-sim", "4.0G"),
+            ("android-emu", "4.0G"),
+        ]
+    );
+    assert!(sandbox.started().is_empty());
 }
