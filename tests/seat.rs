@@ -2053,7 +2053,10 @@ fn a_simulator_that_never_shuts_down_blocks_no_seat_and_counts_until_a_sweep_see
     assert_eq!(holder.exit_code(), Some(0), "{}", holder.stderr());
 }
 
-fn a_seat_gets_the_simulator_only_once_it_is_off(sandbox: &Sandbox, limit: Duration) {
+fn a_seat_gets_the_simulator_only_once_it_is_off(
+    sandbox: &Sandbox,
+    limit: Duration,
+) -> Vec<String> {
     let script = format!("{}; {}", boot(SIM), held("next"));
     let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
     assert!(
@@ -2078,18 +2081,7 @@ fn a_seat_gets_the_simulator_only_once_it_is_off(sandbox: &Sandbox, limit: Durat
         "next got the simulator before it was off:\n{}",
         calls.join("\n")
     );
-    let count = |prefix: &str| {
-        calls[..handed]
-            .iter()
-            .filter(|call| call.starts_with(prefix))
-            .count()
-    };
-    assert_eq!(
-        count("simctl shutdown"),
-        count("ended simctl shutdown"),
-        "a shutdown still ran when next got the simulator:\n{}",
-        calls.join("\n")
-    );
+    let before = calls[..handed].to_vec();
 
     sandbox.release("next");
     assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
@@ -2110,6 +2102,17 @@ fn a_seat_gets_the_simulator_only_once_it_is_off(sandbox: &Sandbox, limit: Durat
         "true",
         "{report}"
     );
+    before
+}
+
+fn every_shutdown_ended(calls: &[String]) {
+    let count = |prefix: &str| calls.iter().filter(|call| call.starts_with(prefix)).count();
+    assert_eq!(
+        count("simctl shutdown"),
+        count("ended simctl shutdown"),
+        "a shutdown still ran when next got the simulator:\n{}",
+        calls.join("\n")
+    );
 }
 
 fn a_sweep_dying_mid_shutdown(signal: &str) {
@@ -2127,7 +2130,9 @@ fn a_sweep_dying_mid_shutdown(signal: &str) {
     sweep.0.wait().expect("wait for maitred clean");
     let status = sandbox.status();
     assert!(status.contains("남은 끄기 도구"), "{status}");
-    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
+    every_shutdown_ended(&a_seat_gets_the_simulator_only_once_it_is_off(
+        &sandbox, SLOW,
+    ));
 }
 
 #[test]
@@ -2186,7 +2191,9 @@ fn a_build_seat_terminated_mid_shutdown_hands_the_simulator_over_only_after_its_
     );
     assert!(kill("-TERM", &build.pid()));
     build.wait(LIMIT).expect("the build seat ends");
-    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
+    every_shutdown_ended(&a_seat_gets_the_simulator_only_once_it_is_off(
+        &sandbox, SLOW,
+    ));
 }
 
 #[test]
@@ -2246,7 +2253,7 @@ fn a_mark_taken_over_while_the_simulator_is_still_shutting_down_holds_it_until_i
     let sandbox = simulators("sim-orphan-shutting");
     borrow(&sandbox);
     sandbox.set("idle = 0s");
-    sandbox.write("tools/slow-shutdown", &["1"]);
+    sandbox.write("tools/slow-shutdown", &["2"]);
     sandbox.write("tools/transit", &["4"]);
     let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
     assert!(
@@ -2256,13 +2263,17 @@ fn a_mark_taken_over_while_the_simulator_is_still_shutting_down_holds_it_until_i
     );
     assert!(kill("-KILL", &sweep.0.id().to_string()));
     sweep.0.wait().expect("wait for maitred clean");
-    let ended = format!("ended simctl shutdown {SIM}");
-    assert!(
-        within(SLOW, || sandbox.lines("tools/calls").contains(&ended)),
-        "{}",
-        sandbox.read("tools/calls")
+    let before = a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
+    every_shutdown_ended(&before);
+    assert_eq!(
+        before
+            .iter()
+            .filter(|call| call.starts_with("simctl shutdown"))
+            .count(),
+        1,
+        "the sweep that took the mark over shut the simulator down again:\n{}",
+        before.join("\n")
     );
-    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
 }
 
 #[test]
@@ -2287,7 +2298,16 @@ fn a_simulator_still_shutting_down_past_the_deadline_stays_blocked_until_a_later
             .any(|line| line.contains(SIM) && line.contains("꺼지는 중")),
         "{status}"
     );
-    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
+    let later = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    let taken = format!("끄는 중 (pid {})", later.0.id());
+    assert!(
+        within(SLOW, || sandbox.status().contains(&taken)),
+        "{}",
+        sandbox.status()
+    );
+    every_shutdown_ended(&a_seat_gets_the_simulator_only_once_it_is_off(
+        &sandbox, SLOW,
+    ));
 }
 
 #[test]
