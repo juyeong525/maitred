@@ -24,7 +24,7 @@ pub fn status(json: bool) -> ExitCode {
 }
 
 pub fn queue() -> ExitCode {
-    line().unwrap_or_else(|err| {
+    list().unwrap_or_else(|err| {
         eprintln!("{QUEUE} {err}");
         ExitCode::FAILURE
     })
@@ -41,6 +41,7 @@ struct Report<'a> {
     config: &'a Config,
     total: u64,
     budget: u64,
+    used: u64,
     pressure: Pressure,
     records: &'a Records,
     stale: &'a [Stale],
@@ -89,6 +90,7 @@ fn report(json: bool) -> Result<ExitCode, String> {
         config: &config,
         total,
         budget,
+        used: used(&records),
         pressure,
         records: &records,
         stale: &stale,
@@ -106,7 +108,7 @@ fn report(json: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn line() -> Result<ExitCode, String> {
+fn list() -> Result<ExitCode, String> {
     let (dir, config, total, pressure) = inputs(QUEUE)?;
     let records = dir.read()?.scan()?.records;
     let waiters = waiters(&records, pressure, config.budget(total));
@@ -138,21 +140,16 @@ fn print_waiters(waiters: &[(&Seat, Result<(), Wait>)], now: u64) {
     }
     println!("대기 {}개", waiters.len());
     for (index, (seat, wait)) in waiters.iter().enumerate() {
-        let device = seat
-            .bundle
-            .device
-            .as_ref()
-            .map(|id| format!("  기기 {id}"))
-            .unwrap_or_default();
         let reason = match wait {
             Ok(()) => "곧 들어감".to_owned(),
             Err(wait) => wait.to_string(),
         };
         println!(
-            "{:>3}  {}  {}{device}  {}  pid {}  {}  {reason}",
+            "{:>3}  {}  {}{}  {}  pid {}  {}  {reason}",
             index + 1,
             seat.kind.task,
             size::human(seat.bundle.memory),
+            device(seat),
             elapsed(now.saturating_sub(seat.since)),
             seat.id.pid,
             short(&seat.kind.project)
@@ -161,12 +158,7 @@ fn print_waiters(waiters: &[(&Seat, Result<(), Wait>)], now: u64) {
 }
 
 impl Report<'_> {
-    fn used(&self) -> u64 {
-        used(self.records)
-    }
-
     fn print(&self) {
-        let used = self.used();
         println!(
             "예산 {} = 메모리 {} - 평소 앱 {} - 여유 {}",
             size::human(self.budget),
@@ -176,8 +168,8 @@ impl Report<'_> {
         );
         println!(
             "사용 {}, 남음 {}, 압력 {}",
-            size::human(used),
-            size::human(self.budget.saturating_sub(used)),
+            size::human(self.used),
+            size::human(self.budget.saturating_sub(self.used)),
             self.pressure.as_str()
         );
         let seated: Vec<&Seat> = seated(self.records).collect();
@@ -187,19 +179,14 @@ impl Report<'_> {
             println!("앉은 작업 {}개", seated.len());
         }
         for seat in seated {
-            let device = seat
-                .bundle
-                .device
-                .as_ref()
-                .map(|id| format!("  기기 {id}"))
-                .unwrap_or_default();
             println!(
-                "  {}  {}  {}  pid {}  {}{device}",
+                "  {}  {}  {}  pid {}  {}{}",
                 seat.kind.task,
                 size::human(seat.bundle.memory),
                 elapsed(self.now.saturating_sub(seat.since)),
                 seat.id.pid,
-                short(&seat.kind.project)
+                short(&seat.kind.project),
+                device(seat)
             );
         }
         print_waiters(&self.waiters, self.now);
@@ -242,7 +229,6 @@ impl Report<'_> {
     }
 
     fn json(&self) -> Json {
-        let used = self.used();
         let seats: Vec<Json> = seated(self.records)
             .map(|seat| seat_json(seat, self.now).into())
             .collect();
@@ -328,8 +314,8 @@ impl Report<'_> {
             ("usual_apps", self.config.usual_apps.into()),
             ("headroom", self.config.headroom.into()),
             ("budget", self.budget.into()),
-            ("used", used.into()),
-            ("free", self.budget.saturating_sub(used).into()),
+            ("used", self.used.into()),
+            ("free", self.budget.saturating_sub(self.used).into()),
             ("pressure", self.pressure.as_str().into()),
             ("seated", seats.into()),
             ("waiting", waiting.into()),
@@ -362,6 +348,14 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
         ("since", seat.since.into()),
         ("age", now.saturating_sub(seat.since).into()),
     ]
+}
+
+fn device(seat: &Seat) -> String {
+    seat.bundle
+        .device
+        .as_ref()
+        .map(|id| format!("  기기 {id}"))
+        .unwrap_or_default()
 }
 
 fn short(project: &str) -> &str {

@@ -1,5 +1,4 @@
 #[path = "../src/json.rs"]
-#[allow(dead_code)]
 mod json;
 
 use std::collections::HashMap;
