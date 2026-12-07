@@ -65,10 +65,11 @@ pub struct Borrowed {
     pub tries: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Mark {
-    pub closer: ProcessId,
+    pub closer: Option<ProcessId>,
     pub tool: Option<ProcessId>,
+    pub serial: Option<String>,
 }
 
 pub struct Records {
@@ -202,12 +203,16 @@ impl Borrowed {
             memory: fields.number("memory")?,
             since: fields.number("since")?,
             owner: fields.optional_id("owner_pid", "owner_start")?,
-            mark: match fields.optional_id("closer_pid", "closer_start")? {
-                Some(closer) => Some(Mark {
+            mark: match (
+                fields.optional_id("closer_pid", "closer_start")?,
+                fields.get("unsettled"),
+            ) {
+                (None, None) => None,
+                (closer, _) => Some(Mark {
                     closer,
                     tool: fields.optional_id("tool_pid", "tool_start")?,
+                    serial: fields.get("serial").map(str::to_owned),
                 }),
-                None => None,
             },
             tries: fields.optional("tries")?.unwrap_or(0),
         })
@@ -226,12 +231,20 @@ impl Borrowed {
             pairs.push(("owner_pid", owner.pid.to_string()));
             pairs.push(("owner_start", owner.start.to_string()));
         }
-        if let Some(mark) = self.mark {
-            pairs.push(("closer_pid", mark.closer.pid.to_string()));
-            pairs.push(("closer_start", mark.closer.start.to_string()));
+        if let Some(mark) = &self.mark {
+            match mark.closer {
+                Some(closer) => {
+                    pairs.push(("closer_pid", closer.pid.to_string()));
+                    pairs.push(("closer_start", closer.start.to_string()));
+                }
+                None => pairs.push(("unsettled", "1".to_owned())),
+            }
             if let Some(tool) = mark.tool {
                 pairs.push(("tool_pid", tool.pid.to_string()));
                 pairs.push(("tool_start", tool.start.to_string()));
+            }
+            if let Some(serial) = &mark.serial {
+                pairs.push(("serial", serial.clone()));
             }
         }
         if self.tries > 0 {
@@ -242,8 +255,8 @@ impl Borrowed {
 }
 
 impl Mark {
-    pub fn live(self) -> bool {
-        self.closer.alive() || self.tool.is_some_and(ProcessId::group_alive)
+    pub fn live(&self) -> bool {
+        self.closer.is_some_and(ProcessId::alive) || self.tool.is_some_and(ProcessId::group_alive)
     }
 }
 

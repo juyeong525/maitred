@@ -395,14 +395,20 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
 
 pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> String {
     let age = now.saturating_sub(record.since);
-    let mut plan = match record.mark {
-        Some(mark) if mark.closer.alive() => format!("끄는 중 (pid {})", mark.closer.pid),
+    let mut plan = match &record.mark {
+        Some(Mark {
+            closer: Some(closer),
+            ..
+        }) if closer.alive() => format!("끄는 중 (pid {})", closer.pid),
         Some(Mark {
             tool: Some(tool), ..
         }) if tool.group_alive() => format!(
             "끄던 정리가 죽음, 남은 끄기 도구(pid {})가 끝나기를 기다림",
             tool.pid
         ),
+        Some(Mark { closer: None, .. }) => {
+            "꺼지는 중, 다음 seat나 clean --delete가 꺼졌는지 다시 봄".to_owned()
+        }
         Some(_) => "끄던 정리가 죽음, 다음 seat나 clean --delete가 상태를 다시 봄".to_owned(),
         None if given_up(record) => "관리 중단, 켜져 있음".to_owned(),
         None if record.owner.is_some() => {
@@ -417,7 +423,12 @@ pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> Stri
             elapsed(idle.saturating_sub(age))
         ),
     };
-    if record.mark.is_none() && record.tries > 0 {
+    if record
+        .mark
+        .as_ref()
+        .is_none_or(|mark| mark.closer.is_none())
+        && record.tries > 0
+    {
         plan += &format!(" (끄기 {}번 실패)", record.tries);
     }
     format!(

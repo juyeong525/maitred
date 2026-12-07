@@ -1,7 +1,7 @@
 use std::process;
 
 use super::config::Config;
-use super::device::{self, Device, Tools};
+use super::device::{self, Device, Power, Tools};
 use super::state::{Borrowed, Locked, Mark, Records, Seat, StateDir};
 use super::status::parked;
 use super::{CLEAN, elapsed, holder_of, unix_now};
@@ -9,15 +9,19 @@ use crate::memory::ProcessId;
 
 pub const TRIES: u32 = 3;
 
+type Started<'a> = &'a dyn Fn(ProcessId, Option<&str>) -> Result<(), String>;
+
 enum End {
     Gone,
     Idle,
-    Failed,
+    Failed(String),
+    Unsettled(String),
 }
 
 pub struct Marked {
     record: Borrowed,
     reread: bool,
+    taken: Option<Mark>,
 }
 
 pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) {
@@ -28,9 +32,9 @@ pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) {
     if device.form.row().is_none() {
         return;
     }
-    match device::running(device, tools) {
-        Ok(true) => {}
-        Ok(false) => {
+    match device::wait(device, None, tools, device::settled) {
+        Ok(Power::On) => {}
+        Ok(Power::Off) => {
             let borrowed = Borrowed {
                 device: device.clone(),
                 kind: seat.kind.clone(),
@@ -47,6 +51,12 @@ pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) {
                 say(&err);
             }
         }
+        Ok(Power::Changing) => say(&format!(
+            "{} {}가 {}초 동안 켜지거나 꺼지는 중이라 seat가 끝나도 끄지 않습니다",
+            device.form.label(),
+            device.id,
+            device::TIMEOUT.as_secs()
+        )),
         Err(err) => say(&format!(
             "{} {}가 켜져 있는지 확인하지 못해 seat가 끝나도 끄지 않습니다: {err}",
             device.form.label(),
@@ -82,7 +92,7 @@ pub fn due(records: &Records, idle: u64, now: u64) -> impl Iterator<Item = &Borr
 
 pub fn is_due(records: &Records, record: &Borrowed, idle: u64, now: u64) -> bool {
     holder_of(records, &record.device.id).is_none()
-        && match (record.mark, record.owner) {
+        && match (&record.mark, record.owner) {
             (Some(mark), _) => !mark.live(),
             (None, Some(owner)) => records.seats.iter().all(|seat| seat.id != owner),
             (None, None) => now.saturating_sub(record.since) >= idle,
@@ -109,10 +119,12 @@ pub fn mark(locked: &Locked, idle: u64, me: ProcessId) -> Result<Vec<Marked>, St
     let mut marked = Vec::new();
     for record in due(&records, idle, unix_now()) {
         let reread = given_up(record);
+        let taken = record.mark.clone();
         let record = Borrowed {
             mark: Some(Mark {
-                closer: me,
+                closer: Some(me),
                 tool: None,
+                serial: taken.as_ref().and_then(|mark| mark.serial.clone()),
             }),
             tries: if reread {
                 record.tries
@@ -122,7 +134,11 @@ pub fn mark(locked: &Locked, idle: u64, me: ProcessId) -> Result<Vec<Marked>, St
             ..record.clone()
         };
         locked.write_borrowed(&record)?;
-        marked.push(Marked { record, reread });
+        marked.push(Marked {
+            record,
+            reread,
+            taken,
+        });
     }
     Ok(marked)
 }
@@ -149,12 +165,16 @@ pub fn settle(
             };
             let shut = !marked.reread
                 && (record.owner.is_none() || !keeps(&record.device, &record.kind.task));
-            let started = |tool| note(dir, &record.device, me, tool);
-            let end =
-                close(&record.device, shut, &why, tools, &started, say).unwrap_or_else(|err| {
-                    failures.push(err);
-                    End::Failed
-                });
+            let started = |tool, serial: Option<&str>| note(dir, &record.device, me, tool, serial);
+            let end = close(
+                &record.device,
+                shut,
+                marked.taken.as_ref(),
+                &why,
+                tools,
+                &started,
+                say,
+            );
             (marked, end)
         })
         .collect();
@@ -162,35 +182,49 @@ pub fn settle(
     let locked = dir.lock()?;
     let records = locked.load()?;
     let now = unix_now();
-    for (Marked { record, reread }, end) in ends {
-        let mine = records.borrowed.iter().any(|current| {
-            current.device == record.device && current.mark.is_some_and(|mark| mark.closer == me)
-        });
-        if !mine {
+    for (Marked { record, reread, .. }, end) in ends {
+        let Some(current) = records.borrowed.iter().find(|current| {
+            current.device == record.device
+                && current
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark| mark.closer == Some(me))
+        }) else {
             continue;
-        }
-        let tries = match end {
+        };
+        let failed = matches!(end, End::Failed(_) | End::Unsettled(_));
+        let (tries, owner, mark) = match end {
             End::Gone => {
                 locked.remove_borrowed(&record.device)?;
                 continue;
             }
-            End::Idle if !reread => 0,
-            End::Idle => record.tries,
-            End::Failed => {
-                if !reread && given_up(&record) {
-                    failures.push(format!(
-                        "{} {}를 {TRIES}번 끄지 못해 더는 관리하지 않습니다. 직접 끄세요",
-                        record.device.form.label(),
-                        record.device.id
-                    ));
-                }
-                record.tries
+            End::Idle if !reread => (0, None, None),
+            End::Idle => (record.tries, None, None),
+            End::Failed(err) => {
+                failures.push(err);
+                (record.tries, None, None)
+            }
+            End::Unsettled(err) => {
+                failures.push(err);
+                let mark = Mark {
+                    closer: None,
+                    tool: None,
+                    serial: current.mark.as_ref().and_then(|mark| mark.serial.clone()),
+                };
+                (record.tries, record.owner, Some(mark))
             }
         };
+        if failed && !reread && given_up(&record) {
+            failures.push(format!(
+                "{} {}를 {TRIES}번 끄지 못해 더는 관리하지 않습니다. 직접 끄세요",
+                record.device.form.label(),
+                record.device.id
+            ));
+        }
         locked.write_borrowed(&Borrowed {
             since: now,
-            owner: None,
-            mark: None,
+            owner,
+            mark,
             tries,
             ..record
         })?;
@@ -241,14 +275,24 @@ fn borrowed(delete: bool) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-fn note(dir: &StateDir, device: &Device, me: ProcessId, tool: ProcessId) -> Result<(), String> {
+fn note(
+    dir: &StateDir,
+    device: &Device,
+    me: ProcessId,
+    tool: ProcessId,
+    serial: Option<&str>,
+) -> Result<(), String> {
     let locked = dir.lock()?;
     let record = locked
         .load()?
         .borrowed
         .into_iter()
         .find(|record| {
-            record.device == *device && record.mark.is_some_and(|mark| mark.closer == me)
+            record.device == *device
+                && record
+                    .mark
+                    .as_ref()
+                    .is_some_and(|mark| mark.closer == Some(me))
         })
         .ok_or_else(|| {
             format!(
@@ -259,8 +303,9 @@ fn note(dir: &StateDir, device: &Device, me: ProcessId, tool: ProcessId) -> Resu
         })?;
     locked.write_borrowed(&Borrowed {
         mark: Some(Mark {
-            closer: me,
+            closer: Some(me),
             tool: Some(tool),
+            serial: serial.map(str::to_owned),
         }),
         ..record
     })
@@ -273,24 +318,47 @@ fn keeps(device: &Device, task: &str) -> bool {
 fn close(
     device: &Device,
     shut: bool,
+    taken: Option<&Mark>,
     why: &str,
     tools: &Tools,
-    started: &dyn Fn(ProcessId) -> Result<(), String>,
+    started: Started,
     say: fn(&str),
-) -> Result<End, String> {
+) -> End {
     let name = format!("{} {}", device.form.label(), device.id);
-    let failed = |err| format!("{name}를 끄지 못했습니다: {err}");
-    if !device::running(device, tools).map_err(failed)? {
-        return Ok(End::Gone);
+    let failed = |err| End::Failed(format!("{name}를 끄지 못했습니다: {err}"));
+    let unsettled = |seen: Result<Power, String>| {
+        let why = match seen {
+            Ok(_) => format!("{}초 안에 꺼지지 않았습니다", device::TIMEOUT.as_secs()),
+            Err(err) => format!("꺼졌는지 확인하지 못했습니다: {err}"),
+        };
+        End::Unsettled(format!(
+            "{name}가 {why}. 꺼진 것을 볼 때까지 seat에 넘기지 않습니다"
+        ))
+    };
+    let sent = taken.and_then(|mark| mark.serial.as_deref());
+    match device::wait(device, sent, tools, device::settled) {
+        Ok(Power::Off) => return End::Gone,
+        Ok(Power::On) if !shut => return End::Idle,
+        Ok(Power::On) => {}
+        Err(err) if taken.is_none() => return failed(err),
+        seen => return unsettled(seen),
     }
-    if !shut {
-        return Ok(End::Idle);
+    let serial = match device::serial(device, tools) {
+        Ok(serial) => serial,
+        Err(err) => return failed(err),
+    };
+    let serial = serial.as_deref();
+    let result = device::shutdown(device, serial, tools, &|tool| started(tool, serial));
+    let done: fn(Power) -> bool = match result {
+        Ok(()) => |power| power == Power::Off,
+        Err(_) => device::settled,
+    };
+    match (device::wait(device, serial, tools, done), result) {
+        (Ok(Power::Off), _) => {
+            say(&format!("{name}를 껐습니다 ({why})"));
+            End::Gone
+        }
+        (Ok(Power::On), Err(err)) => failed(err),
+        (seen, _) => unsettled(seen),
     }
-    if let Err(err) = device::shutdown(device, tools, started)
-        && device::running(device, tools) != Ok(false)
-    {
-        return Err(failed(err));
-    }
-    say(&format!("{name}를 껐습니다 ({why})"));
-    Ok(End::Gone)
 }

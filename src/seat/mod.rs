@@ -313,7 +313,7 @@ fn ago(seconds: u64) -> String {
 enum Wait {
     Ahead(usize),
     Device { id: String, task: String, pid: u32 },
-    Closing { id: String, pid: u32 },
+    Closing { id: String, pid: Option<u32> },
     Pressure(Pressure),
     Budget { used: u64, need: u64, budget: u64 },
 }
@@ -369,10 +369,11 @@ fn blocker(records: &Records, id: &str) -> Option<Wait> {
         .borrowed
         .iter()
         .find(|record| record.device.id == id)?
-        .mark?;
+        .mark
+        .as_ref()?;
     Some(Wait::Closing {
         id: id.to_owned(),
-        pid: mark.closer.pid,
+        pid: mark.closer.map(|closer| closer.pid),
     })
 }
 
@@ -452,7 +453,8 @@ impl fmt::Display for Wait {
         match self {
             Wait::Ahead(count) => write!(f, "앞에 {count}개"),
             Wait::Device { id, task, pid } => write!(f, "기기 {id} 사용 중 ({task}, pid {pid})"),
-            Wait::Closing { id, pid } => write!(f, "기기 {id} 끄는 중 (pid {pid})"),
+            Wait::Closing { id, pid: Some(pid) } => write!(f, "기기 {id} 끄는 중 (pid {pid})"),
+            Wait::Closing { id, pid: None } => write!(f, "기기 {id} 끄는 중 (꺼지기를 기다림)"),
             Wait::Pressure(pressure) => write!(f, "메모리 압력 {}", pressure.as_str()),
             Wait::Budget { used, need, budget } => write!(
                 f,

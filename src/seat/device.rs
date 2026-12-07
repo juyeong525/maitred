@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::state::StateDir;
 use crate::json::Json;
 use crate::memory::{self, ProcessId};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+const READ_EVERY: Duration = Duration::from_millis(200);
 const GATE: &str = r#"read -r _ && exec "$0" "$@""#;
 
 type Gate<'a> = &'a dyn Fn(ProcessId) -> Result<(), String>;
@@ -24,6 +25,13 @@ pub enum Form {
     Physical,
     Simulator,
     Emulator,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Power {
+    On,
+    Off,
+    Changing,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -54,7 +62,7 @@ struct Connected {
 struct Simulator {
     udid: String,
     available: bool,
-    booted: bool,
+    power: Power,
 }
 
 impl Form {
@@ -89,45 +97,83 @@ impl Form {
     }
 }
 
-pub fn running(device: &Device, tools: &Tools) -> Result<bool, String> {
+pub fn power(device: &Device, sent: Option<&str>, tools: &Tools) -> Result<Power, String> {
     match device.form {
-        Form::Physical => Ok(false),
+        Form::Physical => Ok(Power::Off),
         Form::Simulator => Ok(simulators(&tools.xcrun)?
-            .iter()
-            .any(|sim| sim.udid == device.id && sim.booted)),
-        Form::Emulator => Ok(serial(&device.id, tools)?.is_some()),
+            .into_iter()
+            .find(|sim| sim.udid == device.id)
+            .map_or(Power::Off, |sim| sim.power)),
+        Form::Emulator => {
+            let text = attached(&tools.adb)?;
+            let mut power = Power::Off;
+            for (serial, state) in listed(&text).filter_map(emulator) {
+                match avd_name(&tools.adb, serial) {
+                    Some(avd) if avd == device.id && state == "device" => return Ok(Power::On),
+                    Some(avd) if avd == device.id => return Ok(Power::Changing),
+                    None if sent == Some(serial) => power = Power::Changing,
+                    _ => {}
+                }
+            }
+            Ok(power)
+        }
     }
 }
 
-pub fn shutdown(device: &Device, tools: &Tools, started: Gate) -> Result<(), String> {
-    let id = device.id.as_str();
-    match device.form {
-        Form::Physical => return Ok(()),
-        Form::Simulator => run(
-            "xcrun",
-            &tools.xcrun,
-            &["simctl", "shutdown", id].map(OsStr::new),
-            Some(started),
-        ),
-        Form::Emulator => match serial(id, tools)? {
-            Some(serial) => run(
-                "adb",
-                &tools.adb,
-                &["-s", serial.as_str(), "emu", "kill"].map(OsStr::new),
-                Some(started),
-            ),
-            None => return Ok(()),
-        },
+pub fn wait(
+    device: &Device,
+    sent: Option<&str>,
+    tools: &Tools,
+    done: fn(Power) -> bool,
+) -> Result<Power, String> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let power = power(device, sent, tools)?;
+        if done(power) || Instant::now() >= deadline {
+            return Ok(power);
+        }
+        thread::sleep(READ_EVERY);
     }
-    .map(drop)
 }
 
-fn serial(avd: &str, tools: &Tools) -> Result<Option<String>, String> {
+pub fn settled(power: Power) -> bool {
+    power != Power::Changing
+}
+
+pub fn serial(device: &Device, tools: &Tools) -> Result<Option<String>, String> {
+    if device.form != Form::Emulator {
+        return Ok(None);
+    }
     let text = attached(&tools.adb)?;
     Ok(listed(&text)
-        .filter_map(emulator_serial)
-        .find(|serial| avd_name(&tools.adb, serial).as_deref() == Some(avd))
+        .filter_map(emulator)
+        .map(|(serial, _)| serial)
+        .find(|serial| avd_name(&tools.adb, serial).as_deref() == Some(device.id.as_str()))
         .map(str::to_owned))
+}
+
+pub fn shutdown(
+    device: &Device,
+    serial: Option<&str>,
+    tools: &Tools,
+    started: Gate,
+) -> Result<(), String> {
+    match (device.form, serial) {
+        (Form::Simulator, _) => run(
+            "xcrun",
+            &tools.xcrun,
+            &["simctl", "shutdown", device.id.as_str()].map(OsStr::new),
+            Some(started),
+        ),
+        (Form::Emulator, Some(serial)) => run(
+            "adb",
+            &tools.adb,
+            &["-s", serial, "emu", "kill"].map(OsStr::new),
+            Some(started),
+        ),
+        _ => return Ok(()),
+    }
+    .map(drop)
 }
 
 pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
@@ -168,8 +214,8 @@ pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
             }
             connected.extend(phones);
             if listed(&text)
-                .filter_map(emulator_serial)
-                .any(|serial| serial == requested)
+                .filter_map(emulator)
+                .any(|(serial, _)| serial == requested)
                 && let Some(avd) = avd_name(&tools.adb, requested)
             {
                 return Ok(Device {
@@ -338,7 +384,11 @@ fn simulator(entry: &Json) -> Option<Simulator> {
     Some(Simulator {
         udid: text(entry, &["udid"])?.to_owned(),
         available: matches!(entry.get("isAvailable"), Some(Json::Scalar(flag)) if flag == "true"),
-        booted: text(entry, &["state"])? != "Shutdown",
+        power: match text(entry, &["state"])? {
+            "Booted" => Power::On,
+            "Shutdown" => Power::Off,
+            _ => Power::Changing,
+        },
     })
 }
 
@@ -368,10 +418,12 @@ fn android_device(line: &str) -> Option<Connected> {
     })
 }
 
-fn emulator_serial(line: &str) -> Option<&str> {
-    line.split_whitespace()
+fn emulator(line: &str) -> Option<(&str, &str)> {
+    let mut fields = line.split_whitespace();
+    let serial = fields
         .next()
-        .filter(|serial| serial.starts_with("emulator-"))
+        .filter(|serial| serial.starts_with("emulator-"))?;
+    Some((serial, fields.next().unwrap_or_default()))
 }
 
 fn avd_name(adb: &[PathBuf], serial: &str) -> Option<String> {
