@@ -43,9 +43,29 @@ pub struct Daemon {
     pub kind: Kind,
 }
 
+pub struct Leftover {
+    pub daemon: Daemon,
+    pub footprint: u64,
+}
+
 pub struct Records {
     pub seats: Vec<Seat>,
-    pub leftover: HashMap<Kind, u64>,
+    pub leftover: Vec<Leftover>,
+}
+
+pub enum Reason {
+    Dead,
+    Unreadable,
+}
+
+pub struct Stale {
+    pub path: PathBuf,
+    pub reason: Reason,
+}
+
+pub struct Scan {
+    pub records: Records,
+    pub stale: Vec<Stale>,
 }
 
 impl Seat {
@@ -228,6 +248,37 @@ impl StateDir {
             _file: file,
         })
     }
+
+    pub fn read(&self) -> Result<Reader<'_>, String> {
+        let path = self.root.join("lock");
+        let file = match File::open(&path) {
+            Ok(file) => {
+                file.lock_shared().map_err(context(&path))?;
+                Some(file)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(context(&path)(err)),
+        };
+        Ok(Reader {
+            dir: self,
+            _file: file,
+        })
+    }
+}
+
+pub struct Reader<'a> {
+    dir: &'a StateDir,
+    _file: Option<File>,
+}
+
+impl Reader<'_> {
+    pub fn scan(&self) -> Result<Scan, String> {
+        scan(self.dir)
+    }
+
+    pub fn costs(&self) -> Result<Costs, String> {
+        Costs::load(&self.dir.costs())
+    }
 }
 
 pub struct Locked<'a> {
@@ -237,32 +288,19 @@ pub struct Locked<'a> {
 
 impl Locked<'_> {
     pub fn load(&self) -> Result<Records, String> {
-        let mut seats = Vec::new();
-        for path in entries(&self.dir.seats())? {
-            match fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| Seat::parse(&text))
-            {
-                Some(seat) if seat.live() => seats.push(seat),
-                Some(_) => remove(&path),
-                None => self.discard(&path),
+        let Scan { records, stale } = scan(self.dir)?;
+        for Stale { path, reason } in stale {
+            let path = self.dir.root.join(path);
+            if let Reason::Unreadable = reason {
+                eprintln!(
+                    "{} 읽을 수 없는 기록을 지웁니다: {}",
+                    self.dir.prefix,
+                    path.display()
+                );
             }
+            remove(&path);
         }
-        let mut leftover: HashMap<Kind, u64> = HashMap::new();
-        for path in entries(&self.dir.daemons())? {
-            match fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| Daemon::parse(&text))
-            {
-                Some(daemon) => match daemon.id.footprint() {
-                    Some(bytes) => *leftover.entry(daemon.kind).or_default() += bytes,
-                    None => remove(&path),
-                },
-                None => self.discard(&path),
-            }
-        }
-        seats.sort_by_key(|seat| seat.ticket);
-        Ok(Records { seats, leftover })
+        Ok(records)
     }
 
     pub fn write_seat(&self, seat: &Seat) -> Result<(), String> {
@@ -292,23 +330,55 @@ impl Locked<'_> {
             _ => Ok(()),
         }
     }
-
-    fn discard(&self, path: &Path) {
-        eprintln!(
-            "{} 읽을 수 없는 기록을 지웁니다: {}",
-            self.dir.prefix,
-            path.display()
-        );
-        remove(path);
-    }
 }
 
-fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+fn scan(dir: &StateDir) -> Result<Scan, String> {
+    let mut seats = Vec::new();
+    let mut leftover = Vec::new();
+    let mut stale = Vec::new();
+    let mut mark = |path, reason| stale.push(Stale { path, reason });
+    for path in entries(&dir.root, "seats")? {
+        match read(&dir.root.join(&path), Seat::parse) {
+            Some(seat) if seat.live() => seats.push(seat),
+            Some(_) => mark(path, Reason::Dead),
+            None => mark(path, Reason::Unreadable),
+        }
+    }
+    for path in entries(&dir.root, "daemons")? {
+        match read(&dir.root.join(&path), Daemon::parse) {
+            Some(daemon) => match daemon.id.footprint() {
+                Some(footprint) => leftover.push(Leftover { daemon, footprint }),
+                None => mark(path, Reason::Dead),
+            },
+            None => mark(path, Reason::Unreadable),
+        }
+    }
+    seats.sort_by_key(|seat| seat.ticket);
+    leftover.sort_by_key(|leftover| leftover.daemon.id.pid);
+    stale.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Scan {
+        records: Records { seats, leftover },
+        stale,
+    })
+}
+
+fn read<T>(path: &Path, parse: fn(&str) -> Option<T>) -> Option<T> {
+    fs::read_to_string(path).ok().and_then(|text| parse(&text))
+}
+
+fn entries(root: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    let dir = root.join(name);
+    let list = match fs::read_dir(&dir) {
+        Ok(list) => list,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(context(&dir)(err)),
+    };
     let mut paths = Vec::new();
-    for entry in fs::read_dir(dir).map_err(context(dir))? {
-        let entry = entry.map_err(context(dir))?;
-        if !entry.file_name().as_encoded_bytes().starts_with(b".") {
-            paths.push(entry.path());
+    for entry in list {
+        let entry = entry.map_err(context(&dir))?;
+        let file = entry.file_name();
+        if !file.as_encoded_bytes().starts_with(b".") {
+            paths.push(Path::new(name).join(file));
         }
     }
     Ok(paths)
