@@ -14,6 +14,7 @@ check() {
         -metadir "$meta/$1" -config "$1.cfg" MCSeat.tla 2>&1)
     case $2 in
         pass) pattern='^Model checking completed. No error has been found.' ;;
+        WaiterAdmitted) pattern="^Error: Temporal property $2 was violated." ;;
         *) pattern="^Error: Invariant $2 is violated." ;;
     esac
     if echo "$out" | grep -q "$pattern"; then
@@ -29,4 +30,5 @@ check MCSeat pass
 check MCSeatPartial DeadlockFree
 check MCSeatNoLone DeadlockFree
 check MCSeatReleaseOnSeatDeath RunningCommandHoldsSeat
+check MCSeatNoRestore WaiterAdmitted
 exit $status
