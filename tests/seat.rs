@@ -2073,6 +2073,8 @@ fn a_sweep_dying_mid_shutdown(signal: &str) {
     );
     assert!(kill(signal, &sweep.0.id().to_string()));
     sweep.0.wait().expect("wait for maitred clean");
+    let status = sandbox.status();
+    assert!(status.contains("남은 끄기 도구"), "{status}");
     a_seat_gets_the_simulator_only_after_its_shutdown_ended(&sandbox);
 }
 
@@ -2084,6 +2086,40 @@ fn a_sweep_terminated_mid_shutdown_hands_the_simulator_over_only_after_its_tool(
 #[test]
 fn a_sweep_killed_mid_shutdown_hands_the_simulator_over_only_after_its_tool() {
     a_sweep_dying_mid_shutdown("-KILL");
+}
+
+#[test]
+fn a_mark_left_by_a_dead_sweep_is_settled_by_reading_the_simulator_again() {
+    let sandbox = simulators("sim-orphan-read");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/slow-shutdown", &["1"]);
+    let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    assert!(kill("-KILL", &sweep.0.id().to_string()));
+    sweep.0.wait().expect("wait for maitred clean");
+    let ended = format!("ended simctl shutdown {SIM}");
+    assert!(
+        within(SLOW, || sandbox.lines("tools/calls").contains(&ended)),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    let status = sandbox.status();
+    assert!(status.contains("상태를 다시 봄"), "{status}");
+
+    let out = sandbox.cleaner(true).output().expect("run maitred clean");
+    assert!(out.status.success(), "{out:?}");
+    assert!(list(&sandbox.report(), "devices").is_empty());
+    assert_eq!(
+        sandbox.shutdowns().len(),
+        1,
+        "{}",
+        sandbox.read("tools/calls")
+    );
 }
 
 #[test]
