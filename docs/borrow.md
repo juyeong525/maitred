@@ -125,6 +125,14 @@ maitred에는 상주 프로세스가 없다. 정리(sweep)는 아래 네 경우�
 - 에뮬레이터가 adb 목록에 뜨기 전에 빌드 명령이 끝나면, seat는 에뮬레이터를 꺼진 것으로 보고 기록을 지운다. 그 에뮬레이터는 끄지 않는다.
 - `adb connect`로 붙은 에뮬레이터는 여전히 실기기로 받는다(#27).
 
+## 실제 맥에서 탐지를 확인한다
+
+`scripts/check-real-devices.sh`는 꺼진 시뮬레이터 하나와 AVD 하나에 `ios-sim`, `android-emu` seat를 세우고 `/usr/bin/true`를 실행한다. 임시 상태 폴더를 쓰고, 실제 도구는 목록을 읽는 호출만 통과시키는 래퍼로 감싼다. 기기를 켜거나 끄는 호출은 래퍼가 막고, 그런 호출이 있었으면 스크립트가 실패한다. `cargo build`를 먼저 실행한다.
+
+```sh
+scripts/check-real-devices.sh [<시뮬레이터 UDID>] [<AVD 이름>]
+```
+
 ## 테스트용 환경 변수
 
 `MAITRED_DEVICE_TOOLS`를 주면 `xcrun`, `adb`, `emulator`를 그 폴더에서만 찾는다. 테스트는 이 폴더에 기기 상태를 파일로 두는 가짜 도구를 두고, 모든 호출을 기록한다. 실제 시뮬레이터나 에뮬레이터는 켜거나 끄지 않는다. 이 변수는 `MAITRED_STATE_DIR`이 있을 때만 따른다([seat 설계](seat.md#테스트용-환경-변수)).
