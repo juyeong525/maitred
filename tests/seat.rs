@@ -558,6 +558,7 @@ impl Sandbox {
         let out = Command::new(BIN)
             .arg("queue")
             .env("MAITRED_STATE_DIR", &self.dir)
+            .env("MAITRED_PRESSURE", "normal")
             .output()
             .expect("failed to run maitred queue");
         assert!(
@@ -1702,6 +1703,12 @@ fn status_shows_the_numbers_admission_uses() {
             .lines()
             .any(|line| line.starts_with("  1  big  64.0M  ") && line.ends_with(&wait))),
         "{wait}\n{}",
+        sandbox.status()
+    );
+    assert!(
+        eventually(|| sandbox.status().contains(&sandbox.queue())),
+        "{}\n{}",
+        sandbox.queue(),
         sandbox.status()
     );
 

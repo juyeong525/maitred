@@ -21,10 +21,9 @@ use crate::size;
 use config::Config;
 use costs::Costs;
 use state::{Bundle, Daemon, Kind, Leftover, Locked, Records, Seat, State, StateDir};
-pub use status::status;
+pub use status::{queue, status};
 
 const SEAT: &str = "maitred seat:";
-const QUEUE: &str = "maitred queue:";
 const CLEAN: &str = "maitred clean:";
 const POLL: Duration = Duration::from_millis(200);
 const INTERVAL: Duration = Duration::from_millis(100);
@@ -32,13 +31,6 @@ const INTERVAL: Duration = Duration::from_millis(100);
 pub fn seat(task: String, device: Option<String>, cmd: Vec<String>) -> ExitCode {
     take_seat(task, device.as_deref(), &cmd).unwrap_or_else(|err| {
         eprintln!("{SEAT} {err}");
-        ExitCode::FAILURE
-    })
-}
-
-pub fn queue() -> ExitCode {
-    list().unwrap_or_else(|err| {
-        eprintln!("{QUEUE} {err}");
         ExitCode::FAILURE
     })
 }
@@ -431,39 +423,4 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
-}
-
-fn list() -> Result<ExitCode, String> {
-    let dir = StateDir::locate(QUEUE)?;
-    let records = dir.read()?.scan()?.records;
-    let waiting: Vec<&Seat> = records
-        .seats
-        .iter()
-        .filter(|seat| seat.state == State::Waiting)
-        .collect();
-    if waiting.is_empty() {
-        println!("대기 없음");
-        return Ok(ExitCode::SUCCESS);
-    }
-    println!("대기 {}개", waiting.len());
-    let now = unix_now();
-    for (index, seat) in waiting.iter().enumerate() {
-        let device = seat
-            .bundle
-            .device
-            .as_ref()
-            .map(|id| format!("  기기 {id}"))
-            .unwrap_or_default();
-        println!(
-            "{:>3}  {}  {}{device}  {}초  pid {}  {}  {}",
-            index + 1,
-            seat.kind.task,
-            size::human(seat.bundle.memory),
-            now.saturating_sub(seat.since),
-            seat.id.pid,
-            seat.dir,
-            seat.cmd
-        );
-    }
-    Ok(ExitCode::SUCCESS)
 }

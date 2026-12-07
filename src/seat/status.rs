@@ -14,10 +14,18 @@ use crate::memory::Pressure;
 use crate::size;
 
 const STATUS: &str = "maitred status:";
+const QUEUE: &str = "maitred queue:";
 
 pub fn status(json: bool) -> ExitCode {
     report(json).unwrap_or_else(|err| {
         eprintln!("{STATUS} {err}");
+        ExitCode::FAILURE
+    })
+}
+
+pub fn queue() -> ExitCode {
+    line().unwrap_or_else(|err| {
+        eprintln!("{QUEUE} {err}");
         ExitCode::FAILURE
     })
 }
@@ -44,17 +52,14 @@ struct Report<'a> {
 }
 
 fn report(json: bool) -> Result<ExitCode, String> {
-    let dir = StateDir::locate(STATUS)?;
-    let config = Config::load(dir.config())?;
-    let memory = system_memory()?;
-    let pressure = forced_pressure(&dir)?.unwrap_or(memory.pressure);
-    let budget = config.budget(memory.total);
+    let (dir, config, total, pressure) = inputs(STATUS)?;
+    let budget = config.budget(total);
     let (scan, costs) = {
         let reader = dir.read()?;
         (reader.scan()?, reader.costs()?)
     };
     let Scan { records, stale } = scan;
-    let machine = machine(memory.total)?;
+    let machine = machine(total)?;
     let project = project()?;
 
     let mut rows: BTreeMap<&str, (Option<u64>, Option<&Peak>)> = config
@@ -82,7 +87,7 @@ fn report(json: bool) -> Result<ExitCode, String> {
 
     let report = Report {
         config: &config,
-        total: memory.total,
+        total,
         budget,
         pressure,
         records: &records,
@@ -99,6 +104,22 @@ fn report(json: bool) -> Result<ExitCode, String> {
         report.print();
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn line() -> Result<ExitCode, String> {
+    let (dir, config, total, pressure) = inputs(QUEUE)?;
+    let records = dir.read()?.scan()?.records;
+    let waiters = waiters(&records, pressure, config.budget(total));
+    print_waiters(&waiters, unix_now());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn inputs(prefix: &'static str) -> Result<(StateDir, Config, u64, Pressure), String> {
+    let dir = StateDir::locate(prefix)?;
+    let config = Config::load(dir.config())?;
+    let memory = system_memory()?;
+    let pressure = forced_pressure(&dir)?.unwrap_or(memory.pressure);
+    Ok((dir, config, memory.total, pressure))
 }
 
 fn waiters(records: &Records, pressure: Pressure, budget: u64) -> Vec<(&Seat, Result<(), Wait>)> {
