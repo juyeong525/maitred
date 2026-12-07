@@ -1774,7 +1774,6 @@ fn an_emulator_a_build_seat_started_is_killed_once_when_the_seat_ends() {
 }
 
 #[test]
-#[ignore = "#8 status 구현 전"]
 fn an_ios_sim_seat_leaves_its_simulator_running_and_borrowed() {
     let sandbox = simulators("sim-borrow");
     borrow(&sandbox);
@@ -1928,6 +1927,7 @@ fn a_slow_simctl_delays_no_other_seat_or_status() {
     sandbox.write("tools/slow", &["4"]);
     let before = sandbox.lines("tools/calls").len();
     let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    let closing = format!("끄는 중 (pid {})", sweep.0.id());
     let quick = Duration::from_millis(1500);
     for (phase, call) in ["simctl list", "simctl shutdown"].into_iter().enumerate() {
         let inside = within(SLOW, || {
@@ -1945,12 +1945,13 @@ fn a_slow_simctl_delays_no_other_seat_or_status() {
             begun.elapsed()
         );
         let begun = Instant::now();
-        sandbox.status();
+        let status = sandbox.status();
         assert!(
             begun.elapsed() < quick,
             "{call}: status took {:?}",
             begun.elapsed()
         );
+        assert!(status.contains(&closing), "{call}: {status}");
         assert_eq!(sandbox.lines("tools/booted"), [SIM], "{call} ended first");
     }
 
@@ -2296,7 +2297,10 @@ fn status_json_has_every_documented_field() {
                 ("type", "string"),
                 ("id", "string"),
                 ("task", "string"),
-                ("pid", "number"),
+                ("pid", "number|null"),
+                ("memory", "number"),
+                ("managed", "bool"),
+                ("idle", "number|null"),
             ],
         );
     }

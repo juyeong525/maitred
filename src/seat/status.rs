@@ -7,8 +7,8 @@ use super::config::Config;
 use super::costs::Peak;
 use super::state::{Borrowed, Kind, Reason, Records, Scan, Seat, Stale, State, StateDir};
 use super::{
-    Wait, admit, ago, cost, elapsed, forced_pressure, machine, project, seated, system_memory,
-    unix_now, used,
+    Wait, admit, ago, cost, elapsed, forced_pressure, holder_of, machine, project, seated,
+    system_memory, unix_now, used,
 };
 use crate::json::Json;
 use crate::memory::Pressure;
@@ -205,6 +205,16 @@ impl Report<'_> {
                 short(&item.daemon.kind.project)
             );
         }
+        let unheld: Vec<&Borrowed> = self.unheld().collect();
+        if !unheld.is_empty() {
+            println!("켜 둔 기기 {}개", unheld.len());
+        }
+        for record in unheld {
+            println!(
+                "  {}",
+                parked(record, self.records, self.config.idle, self.now)
+            );
+        }
         println!("비용 ({})", short(self.project));
         for row in &self.costs {
             let cost = row.cost.map_or("모르는 작업".to_owned(), size::human);
@@ -227,6 +237,13 @@ impl Report<'_> {
             };
             println!("  {}  {reason}", stale.path.display());
         }
+    }
+
+    fn unheld(&self) -> impl Iterator<Item = &Borrowed> {
+        self.records
+            .borrowed
+            .iter()
+            .filter(|record| holder_of(self.records, &record.device.id).is_none())
     }
 
     fn json(&self) -> Json {
@@ -263,20 +280,40 @@ impl Report<'_> {
                 .into()
             })
             .collect();
-        let devices: Vec<Json> = seated(self.records)
-            .filter_map(|seat| {
-                let device = seat.device()?;
-                Some(
-                    vec![
-                        ("type", device.form.as_str().into()),
-                        ("id", device.id.as_str().into()),
-                        ("task", seat.kind.task.as_str().into()),
-                        ("pid", seat.id.pid.into()),
-                    ]
-                    .into(),
-                )
-            })
-            .collect();
+        let held = seated(self.records).filter_map(|seat| {
+            let held = seat.bundle.device.as_ref()?;
+            let id = held.device.id.as_str();
+            let managed = self
+                .records
+                .borrowed
+                .iter()
+                .any(|record| record.device.id == id);
+            Some(
+                vec![
+                    ("type", held.device.form.as_str().into()),
+                    ("id", id.into()),
+                    ("task", seat.kind.task.as_str().into()),
+                    ("pid", Some(seat.id.pid).into()),
+                    ("memory", held.memory.into()),
+                    ("managed", managed.into()),
+                    ("idle", None::<u64>.into()),
+                ]
+                .into(),
+            )
+        });
+        let unheld = self.unheld().map(|record| {
+            vec![
+                ("type", record.device.form.as_str().into()),
+                ("id", record.device.id.as_str().into()),
+                ("task", record.kind.task.as_str().into()),
+                ("pid", None::<u32>.into()),
+                ("memory", record.memory.into()),
+                ("managed", true.into()),
+                ("idle", Some(self.now.saturating_sub(record.since)).into()),
+            ]
+            .into()
+        });
+        let devices: Vec<Json> = held.chain(unheld).collect();
         let tasks: Vec<Json> = self
             .costs
             .iter()
