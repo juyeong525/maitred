@@ -5,6 +5,7 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 
 - 제품 요구사항: [docs/PRD.md](docs/PRD.md)
 - 메모리 숫자 실측 보고서: [docs/memory-measurement.md](docs/memory-measurement.md)
+- `seat`가 자리를 정하는 방법과 설정: [docs/seat.md](docs/seat.md)
 
 ## 개발
 
