@@ -861,3 +861,58 @@ fn clean_costs_shows_this_projects_peaks_and_delete_restores_the_default() {
         sandbox.read("costs")
     );
 }
+
+#[test]
+fn a_run_reuses_its_own_projects_leftover_instead_of_adding_to_it() {
+    let sandbox = Sandbox::sized(
+        "reuse",
+        160 * MIB,
+        &[("job", 100 * MIB), ("other", 40 * MIB)],
+    );
+    let (p, q) = (sandbox.path("p"), sandbox.path("q"));
+    for project in [&p, &q] {
+        fs::create_dir_all(project).expect("project dir");
+    }
+    let trace = sandbox.path("trace");
+    let in_dir = |dir: &Path| {
+        let dir = dir.to_path_buf();
+        move |command: &mut Command| {
+            command.current_dir(dir);
+        }
+    };
+
+    let mut leftover = sandbox.seat_with(
+        "leftover",
+        "job",
+        &format!("({DD} | /bin/sleep 30) >/dev/null 2>&1 & /bin/sleep 0.5"),
+        in_dir(&p),
+    );
+    assert_eq!(leftover.exit_code(), Some(0), "{}", leftover.stderr());
+    let mut other = sandbox.seat("other", "other", &held("other"));
+    assert!(eventually(|| sandbox.started() == ["other"]));
+
+    let mut here = sandbox.seat_with(
+        "here",
+        "job",
+        &format!("echo start here >> '{}'", trace.display()),
+        in_dir(&p),
+    );
+    assert_eq!(here.exit_code(), Some(0), "{}", here.stderr());
+    assert_eq!(sandbox.started(), ["other", "here"]);
+
+    let mut there = sandbox.seat_with(
+        "there",
+        "job",
+        &format!("echo start there >> '{}'", trace.display()),
+        in_dir(&q),
+    );
+    assert!(eventually(|| there.stderr().contains("예산 부족")));
+    assert!(never(|| sandbox.started().len() > 2));
+    sandbox.release("other");
+    assert_eq!(there.exit_code(), Some(0), "{}", there.stderr());
+    assert_eq!(other.exit_code(), Some(0), "{}", other.stderr());
+    assert!(
+        leftover.group_alive(),
+        "the leftover ended before the test did"
+    );
+}

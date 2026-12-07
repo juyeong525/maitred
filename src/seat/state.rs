@@ -44,7 +44,7 @@ pub struct Daemon {
 
 pub struct Records {
     pub seats: Vec<Seat>,
-    pub daemon_memory: u64,
+    pub leftover: HashMap<Kind, u64>,
 }
 
 impl Seat {
@@ -243,24 +243,21 @@ impl Locked<'_> {
                 None => self.discard(&path),
             }
         }
-        let mut daemon_memory = 0;
+        let mut leftover: HashMap<Kind, u64> = HashMap::new();
         for path in entries(&self.dir.daemons())? {
             match fs::read_to_string(&path)
                 .ok()
                 .and_then(|text| Daemon::parse(&text))
             {
                 Some(daemon) => match daemon.id.footprint() {
-                    Some(bytes) => daemon_memory += bytes,
+                    Some(bytes) => *leftover.entry(daemon.kind).or_default() += bytes,
                     None => remove(&path),
                 },
                 None => self.discard(&path),
             }
         }
         seats.sort_by_key(|seat| seat.ticket);
-        Ok(Records {
-            seats,
-            daemon_memory,
-        })
+        Ok(Records { seats, leftover })
     }
 
     pub fn write_seat(&self, seat: &Seat) -> Result<(), String> {

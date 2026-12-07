@@ -2,6 +2,7 @@ mod config;
 mod costs;
 mod state;
 
+use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -277,13 +278,31 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
     if seated.peek().is_none() {
         return Ok(());
     }
-    let used = seated.map(|other| other.bundle.memory).sum::<u64>() + records.daemon_memory;
-    let need = me.bundle.memory;
-    if used.saturating_add(need) <= budget {
+    let used = usage(&records.leftover, seated.clone());
+    let with = usage(&records.leftover, seated.chain([me]));
+    if with <= budget {
         Ok(())
     } else {
-        Err(Wait::Budget { used, need, budget })
+        Err(Wait::Budget {
+            used,
+            need: with.saturating_sub(used),
+            budget,
+        })
     }
+}
+
+fn usage<'a>(leftover: &'a HashMap<Kind, u64>, seated: impl Iterator<Item = &'a Seat>) -> u64 {
+    let mut kinds: HashMap<&Kind, (u64, u64)> = leftover
+        .iter()
+        .map(|(kind, &footprint)| (kind, (footprint, 0)))
+        .collect();
+    for seat in seated {
+        let reserved = &mut kinds.entry(&seat.kind).or_default().1;
+        *reserved = reserved.saturating_add(seat.bundle.memory);
+    }
+    kinds.values().fold(0, |sum, &(footprint, reserved)| {
+        sum.saturating_add(footprint.max(reserved))
+    })
 }
 
 impl fmt::Display for Wait {
