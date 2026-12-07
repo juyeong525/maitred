@@ -53,9 +53,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     let config = Config::load(dir.config())?;
     let default = config.cost(&task)?;
     let forced = forced_pressure(&dir)?;
-    if let Some(id) = device {
-        device::find(id, &dir)?;
-    }
+    let device = device.map(|id| device::find(id, &dir)).transpose()?;
     let total = system_memory()?.total;
     let budget = config.budget(total);
     let machine = machine(total)?;
@@ -68,7 +66,10 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
             project: project()?,
             task,
         },
-        bundle: Bundle { memory: default },
+        bundle: Bundle {
+            memory: default,
+            device,
+        },
         since: unix_now(),
         dir: env::current_dir()
             .map(|dir| dir.display().to_string())
@@ -258,6 +259,7 @@ fn ago(seconds: u64) -> String {
 
 enum Wait {
     Ahead(usize),
+    Device { id: String, task: String, pid: u32 },
     Pressure(Pressure),
     Budget { used: u64, need: u64, budget: u64 },
 }
@@ -267,9 +269,25 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
         .seats
         .iter()
         .filter(|other| other.state == State::Waiting && other.ticket < me.ticket)
+        .filter(|other| {
+            other
+                .bundle
+                .device
+                .as_deref()
+                .is_none_or(|device| holder_of(records, device).is_none())
+        })
         .count();
     if ahead > 0 {
         return Err(Wait::Ahead(ahead));
+    }
+    if let Some(device) = &me.bundle.device
+        && let Some(holder) = holder_of(records, device)
+    {
+        return Err(Wait::Device {
+            id: device.clone(),
+            task: holder.kind.task.clone(),
+            pid: holder.id.pid,
+        });
     }
     if pressure != Pressure::Normal {
         return Err(Wait::Pressure(pressure));
@@ -295,6 +313,13 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
     }
 }
 
+fn holder_of<'a>(records: &'a Records, device: &str) -> Option<&'a Seat> {
+    records
+        .seats
+        .iter()
+        .find(|seat| seat.state == State::Seated && seat.bundle.device.as_deref() == Some(device))
+}
+
 fn usage<'a>(leftover: &'a HashMap<Kind, u64>, seated: impl Iterator<Item = &'a Seat>) -> u64 {
     let mut kinds: HashMap<&Kind, (u64, u64)> = leftover
         .iter()
@@ -313,6 +338,7 @@ impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Wait::Ahead(count) => write!(f, "앞에 {count}개"),
+            Wait::Device { id, task, pid } => write!(f, "기기 {id} 사용 중 ({task}, pid {pid})"),
             Wait::Pressure(pressure) => write!(f, "메모리 압력 {}", pressure.as_str()),
             Wait::Budget { used, need, budget } => write!(
                 f,
@@ -382,8 +408,14 @@ fn list() -> Result<ExitCode, String> {
     println!("대기 {}개", waiting.len());
     let now = unix_now();
     for (index, seat) in waiting.iter().enumerate() {
+        let device = seat
+            .bundle
+            .device
+            .as_ref()
+            .map(|id| format!("  기기 {id}"))
+            .unwrap_or_default();
         println!(
-            "{:>3}  {}  {}  {}초  pid {}  {}  {}",
+            "{:>3}  {}  {}{device}  {}초  pid {}  {}  {}",
             index + 1,
             seat.kind.task,
             size::human(seat.bundle.memory),
