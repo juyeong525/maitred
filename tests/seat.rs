@@ -1106,6 +1106,31 @@ fn simulators_and_unavailable_phones_are_not_taken() {
 }
 
 #[test]
+fn paired_but_disconnected_devices_are_neither_taken_nor_listed() {
+    let watch = "00000000-0000AAAA4444BBBB";
+    let old = "00000000-0000CCCC5555DDDD";
+    let sandbox = Sandbox::new("disconnected", 1, &[("job", 1)]);
+    sandbox.tools(
+        Some(&devicectl(&[
+            phone(PHONE, PHONE_ALIAS, "physical", "connected", "Test Phone"),
+            phone(watch, watch, "physical", "disconnected", "Test Watch"),
+            old_phone(old, old, "disconnected", "Old Phone"),
+        ])),
+        None,
+    );
+    for id in [watch, old] {
+        let mut seat = sandbox.seat_on(id, id, "job", "echo start job >> trace");
+        assert_eq!(seat.exit_code(), Some(1), "{}", seat.stderr());
+        let stderr = seat.stderr();
+        assert!(stderr.contains(PHONE), "connected phone missing:\n{stderr}");
+        for hidden in ["Test Watch", "Old Phone"] {
+            assert!(!stderr.contains(hidden), "{hidden} listed:\n{stderr}");
+        }
+    }
+    assert!(sandbox.started().is_empty());
+}
+
+#[test]
 fn a_phone_listed_by_an_older_devicectl_is_taken() {
     let old = "00000000-0000EEEE3333FFFF";
     let sandbox = Sandbox::new("old-devicectl", 1, &[("job", 1)]);
