@@ -1,18 +1,22 @@
 mod config;
+mod costs;
 mod state;
 
 use std::env;
 use std::fmt;
+use std::fs;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{self, Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::exit;
+use crate::git;
 use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
 use crate::size;
 use config::Config;
-use state::{Bundle, Daemon, Locked, Records, Seat, State, StateDir};
+use state::{Bundle, Daemon, Kind, Locked, Records, Seat, State, StateDir};
 
 const SEAT: &str = "maitred seat:";
 const QUEUE: &str = "maitred queue:";
@@ -37,18 +41,21 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     let (program, rest) = cmd.split_first().ok_or("실행할 명령이 없습니다")?;
     let dir = StateDir::locate(SEAT)?;
     let config = Config::load(dir.config())?;
-    let bundle = Bundle {
-        memory: config.cost(&task)?,
-    };
+    let default = config.cost(&task)?;
     let forced = forced_pressure(&dir)?;
-    let budget = config.budget(system_memory()?.total);
+    let total = system_memory()?.total;
+    let budget = config.budget(total);
+    let device = device(total)?;
     let id = ProcessId::of(process::id()).ok_or("자기 프로세스를 읽지 못했습니다")?;
     let mut seat = Seat {
         id,
         ticket: 0,
         state: State::Waiting,
-        task,
-        bundle,
+        kind: Kind {
+            project: project()?,
+            task,
+        },
+        bundle: Bundle { memory: default },
         since: unix_now(),
         dir: env::current_dir()
             .map(|dir| dir.display().to_string())
@@ -70,6 +77,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
         .max()
         .unwrap_or(0)
         + 1;
+    seat.bundle.memory = cost(&locked, &device, &seat.kind, default)?;
     locked.write_seat(&seat)?;
     drop(locked);
 
@@ -83,7 +91,9 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
             drop(locked);
             return Ok(exec(program, rest));
         }
-        if !records.seats.iter().any(|other| other.id == seat.id) {
+        let memory = cost(&locked, &device, &seat.kind, default)?;
+        if memory != seat.bundle.memory || !records.seats.iter().any(|other| other.id == seat.id) {
+            seat.bundle.memory = memory;
             locked.write_seat(&seat)?;
         }
         let pressure = match forced {
@@ -97,7 +107,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
                 break;
             }
             Err(wait) if !announced => {
-                eprintln!("{SEAT} {} 대기 — {wait}", seat.task);
+                eprintln!("{SEAT} {} 대기 — {wait}", seat.kind.task);
                 announced = true;
             }
             Err(_) => {}
@@ -108,7 +118,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     if announced {
         eprintln!(
             "{SEAT} {} 입장 ({}초 대기)",
-            seat.task,
+            seat.kind.task,
             joined.elapsed().as_secs()
         );
     }
@@ -124,7 +134,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     });
     if let Err(err) = dir
         .lock()
-        .and_then(|locked| leave(&locked, &seat, run.as_ref().ok()))
+        .and_then(|locked| leave(&locked, &seat, &device, run.as_ref().ok()))
     {
         eprintln!("{SEAT} {err}");
     }
@@ -135,18 +145,60 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     }
 }
 
-fn leave(locked: &Locked, seat: &Seat, run: Option<&Run>) -> Result<(), String> {
-    for process in run.map_or(&[][..], |run| &run.leftover.processes) {
-        locked.write_daemon(&Daemon {
-            id: ProcessId {
-                pid: process.pid,
-                start: process.start,
-            },
-            name: process.name.clone(),
-            task: seat.task.clone(),
-        })?;
+fn leave(locked: &Locked, seat: &Seat, device: &str, run: Option<&Run>) -> Result<(), String> {
+    if let Some(run) = run {
+        for process in &run.leftover.processes {
+            locked.write_daemon(&Daemon {
+                id: ProcessId {
+                    pid: process.pid,
+                    start: process.start,
+                },
+                name: process.name.clone(),
+                kind: seat.kind.clone(),
+            })?;
+        }
+        if let Err(err) = calibrate(locked, device, &seat.kind, run.peak_lifetime_max) {
+            eprintln!("{SEAT} {err}");
+        }
     }
     locked.remove_seat(seat.id.pid)
+}
+
+fn calibrate(locked: &Locked, device: &str, kind: &Kind, peak: u64) -> Result<(), String> {
+    let mut costs = locked.costs()?;
+    if costs.raise(device, kind, peak, unix_now()) {
+        locked.save_costs(&costs)?;
+    }
+    Ok(())
+}
+
+fn cost(locked: &Locked, device: &str, kind: &Kind, default: u64) -> Result<u64, String> {
+    Ok(locked
+        .costs()?
+        .peak(device, kind)
+        .map_or(default, |peak| peak.bytes.max(default)))
+}
+
+fn device(total: u64) -> Result<String, String> {
+    let cores = memory::cores().map_err(|err| err.to_string())?;
+    Ok(format!("{cores} cores, {}", size::human(total)))
+}
+
+fn project() -> Result<String, String> {
+    let dir = env::current_dir().map_err(|err| format!("현재 폴더를 읽지 못했습니다: {err}"))?;
+    let common = git::run(
+        &dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .and_then(|out| String::from_utf8(out.stdout).ok())
+    .map(|text| PathBuf::from(text.trim_end_matches('\n')));
+    let path = common.unwrap_or(dir);
+    Ok(fs::canonicalize(&path)
+        .unwrap_or(path)
+        .display()
+        .to_string())
 }
 
 enum Wait {
@@ -260,7 +312,7 @@ fn list() -> Result<ExitCode, String> {
         println!(
             "{:>3}  {}  {}  {}초  pid {}  {}  {}",
             index + 1,
-            seat.task,
+            seat.kind.task,
             size::human(seat.bundle.memory),
             now.saturating_sub(seat.since),
             seat.id.pid,

@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use super::costs::Costs;
 use crate::memory::ProcessId;
 
 pub struct Bundle {
@@ -17,11 +18,17 @@ pub enum State {
     Seated,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Kind {
+    pub project: String,
+    pub task: String,
+}
+
 pub struct Seat {
     pub id: ProcessId,
     pub ticket: u64,
     pub state: State,
-    pub task: String,
+    pub kind: Kind,
     pub bundle: Bundle,
     pub since: u64,
     pub dir: String,
@@ -32,7 +39,7 @@ pub struct Seat {
 pub struct Daemon {
     pub id: ProcessId,
     pub name: String,
-    pub task: String,
+    pub kind: Kind,
 }
 
 pub struct Records {
@@ -56,7 +63,7 @@ impl Seat {
             id: fields.id("pid", "start")?,
             ticket: fields.number("ticket")?,
             state,
-            task: fields.get("task")?.to_owned(),
+            kind: fields.kind()?,
             bundle: Bundle {
                 memory: fields.number("memory")?,
             },
@@ -77,7 +84,8 @@ impl Seat {
             ("start", self.id.start.to_string()),
             ("ticket", self.ticket.to_string()),
             ("state", state.to_owned()),
-            ("task", self.task.clone()),
+            ("project", self.kind.project.clone()),
+            ("task", self.kind.task.clone()),
             ("memory", self.bundle.memory.to_string()),
             ("since", self.since.to_string()),
             ("dir", self.dir.clone()),
@@ -101,7 +109,7 @@ impl Daemon {
         Some(Self {
             id: fields.id("pid", "start")?,
             name: fields.get("name")?.to_owned(),
-            task: fields.get("task")?.to_owned(),
+            kind: fields.kind()?,
         })
     }
 
@@ -110,7 +118,8 @@ impl Daemon {
             ("pid", self.id.pid.to_string()),
             ("start", self.id.start.to_string()),
             ("name", self.name.clone()),
-            ("task", self.task.clone()),
+            ("project", self.kind.project.clone()),
+            ("task", self.kind.task.clone()),
         ])
     }
 }
@@ -137,6 +146,13 @@ impl<'a> Fields<'a> {
         Some(ProcessId {
             pid: self.number(pid)?,
             start: self.number(start)?,
+        })
+    }
+
+    fn kind(&self) -> Option<Kind> {
+        Some(Kind {
+            project: self.get("project")?.to_owned(),
+            task: self.get("task")?.to_owned(),
         })
     }
 }
@@ -176,6 +192,10 @@ impl StateDir {
 
     pub fn config(&self) -> PathBuf {
         self.root.join("config")
+    }
+
+    fn costs(&self) -> PathBuf {
+        self.root.join("costs")
     }
 
     fn seats(&self) -> PathBuf {
@@ -244,11 +264,23 @@ impl Locked<'_> {
     }
 
     pub fn write_seat(&self, seat: &Seat) -> Result<(), String> {
-        write(&self.dir.seats(), seat.id.pid, &seat.render())
+        write(&self.dir.seats(), &seat.id.pid.to_string(), &seat.render())
     }
 
     pub fn write_daemon(&self, daemon: &Daemon) -> Result<(), String> {
-        write(&self.dir.daemons(), daemon.id.pid, &daemon.render())
+        write(
+            &self.dir.daemons(),
+            &daemon.id.pid.to_string(),
+            &daemon.render(),
+        )
+    }
+
+    pub fn costs(&self) -> Result<Costs, String> {
+        Costs::load(&self.dir.costs())
+    }
+
+    pub fn save_costs(&self, costs: &Costs) -> Result<(), String> {
+        write(&self.dir.root, "costs", &costs.render())
     }
 
     pub fn remove_seat(&self, pid: u32) -> Result<(), String> {
@@ -280,9 +312,9 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-fn write(dir: &Path, pid: u32, text: &str) -> Result<(), String> {
-    let path = dir.join(pid.to_string());
-    let temp = dir.join(format!(".{pid}"));
+fn write(dir: &Path, name: &str, text: &str) -> Result<(), String> {
+    let path = dir.join(name);
+    let temp = dir.join(format!(".{name}"));
     fs::write(&temp, text)
         .and_then(|()| fs::rename(&temp, &path))
         .map_err(context(&path))
