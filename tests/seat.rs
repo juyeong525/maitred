@@ -345,7 +345,7 @@ fn start(avd: &str) -> String {
 }
 
 fn simulators(name: &str) -> Sandbox {
-    let sandbox = Sandbox::new(name, 8, &[("ios-build", 1), ("ios-sim", 2), ("job", 1)]);
+    let sandbox = Sandbox::new(name, 4, &[("ios-build", 1), ("ios-sim", 2), ("job", 1)]);
     sandbox.connected();
     sandbox.write("tools/sims", &[SIM, OTHER_SIM]);
     sandbox
@@ -1722,7 +1722,7 @@ fn a_seat_on_a_simulator_reserves_the_simulator_once() {
 
 #[test]
 fn a_running_emulator_serial_is_its_avds_alias_and_shares_its_lock() {
-    let sandbox = Sandbox::new("emu-alias", 8, &[("job", 1)]);
+    let sandbox = Sandbox::new("emu-alias", 4, &[("job", 1)]);
     sandbox.connected();
     sandbox.write("tools/avds", &[AVD]);
     sandbox.write("tools/emulators", &[&format!("emulator-5556 {AVD}")]);
@@ -1765,7 +1765,7 @@ fn a_simulator_a_build_seat_booted_is_shut_down_once_when_the_seat_ends() {
 
 #[test]
 fn an_emulator_a_build_seat_started_is_killed_once_when_the_seat_ends() {
-    let sandbox = Sandbox::new("emu-build", 8, &[("gradle-build", 1)]);
+    let sandbox = Sandbox::new("emu-build", 4, &[("gradle-build", 1)]);
     sandbox.connected();
     sandbox.write("tools/avds", &[AVD]);
     let mut build = sandbox.seat_on("build", AVD, "gradle-build", &start(AVD));
@@ -1806,7 +1806,7 @@ fn an_ios_sim_seat_leaves_its_simulator_running_and_borrowed() {
 
 #[test]
 fn an_emulator_an_android_emu_seat_started_in_its_tree_is_counted_once() {
-    let sandbox = Sandbox::new("emu-borrow", 8, &[("android-emu", 2)]);
+    let sandbox = Sandbox::new("emu-borrow", 4, &[("android-emu", 2)]);
     sandbox.connected();
     sandbox.write("tools/avds", &[AVD]);
     let script = format!("{}; /bin/sleep 30 & echo $! > emulator.pid", start(AVD));
