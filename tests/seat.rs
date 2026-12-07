@@ -1356,3 +1356,29 @@ fn queue_shows_the_device_a_seat_waits_for() {
         assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
     }
 }
+
+#[test]
+fn a_nested_seat_takes_only_the_device_its_outer_seat_holds() {
+    let sandbox = Sandbox::new("nested-device", 1, &[("outer", 1), ("inner", 1)]);
+    sandbox.connected();
+    let inner = |name: &str, device: &str| {
+        format!("'{BIN}' seat --device {device} inner -- /bin/sh -c 'echo start {name} >> trace'")
+    };
+    let mut outer = sandbox.seat_on(
+        "outer",
+        PHONE,
+        "outer",
+        &format!(
+            "{} && {}",
+            inner("same", PHONE_ALIAS),
+            inner("other", SERIAL)
+        ),
+    );
+    assert_eq!(outer.exit_code(), Some(1), "{}", outer.stderr());
+    assert_eq!(sandbox.started(), ["same"]);
+    assert!(
+        outer.stderr().contains(&format!("--device {SERIAL}")),
+        "{}",
+        outer.stderr()
+    );
+}

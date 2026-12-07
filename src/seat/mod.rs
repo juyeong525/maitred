@@ -80,9 +80,9 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
 
     let locked = dir.lock()?;
     let records = locked.load()?;
-    if nested(&records) {
+    if let Some(outer) = nested(&records) {
         drop(locked);
-        return Ok(exec(program, rest));
+        return exec_nested(&seat, outer, program, rest);
     }
     seat.ticket = records
         .seats
@@ -100,10 +100,10 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     loop {
         let locked = dir.lock()?;
         let records = locked.load()?;
-        if nested(&records) {
+        if let Some(outer) = nested(&records) {
             locked.remove_seat(seat.id.pid)?;
             drop(locked);
-            return Ok(exec(program, rest));
+            return exec_nested(&seat, outer, program, rest);
         }
         let memory = cost(&locked, &machine, &seat.kind, default)?;
         if memory != seat.bundle.memory || !records.seats.iter().any(|other| other.id == seat.id) {
@@ -351,15 +351,29 @@ impl fmt::Display for Wait {
     }
 }
 
-fn nested(records: &Records) -> bool {
+fn nested(records: &Records) -> Option<&Seat> {
     // SAFETY: getpgrp has no preconditions and cannot fail.
     let own = unsafe { libc::getpgrp() };
-    records.seats.iter().any(|seat| {
+    records.seats.iter().find(|seat| {
         seat.state == State::Seated
             && seat.group.is_some_and(|group| {
                 libc::pid_t::try_from(group.pid) == Ok(own) && group.group_alive()
             })
     })
+}
+
+fn exec_nested(
+    seat: &Seat,
+    outer: &Seat,
+    program: &str,
+    rest: &[String],
+) -> Result<ExitCode, String> {
+    match &seat.bundle.device {
+        Some(id) if outer.bundle.device.as_ref() != Some(id) => Err(format!(
+            "seat 안의 seat는 바깥 seat가 잡은 기기만 쓸 수 있습니다 (요청한 기기: {id}). 바깥 seat에 `--device {id}` 옵션을 붙이세요"
+        )),
+        _ => Ok(exec(program, rest)),
+    }
 }
 
 fn exec(program: &str, rest: &[String]) -> ExitCode {
