@@ -35,6 +35,14 @@ const AVD: &str = "Test_Pixel_API_35";
 const SLOW: Duration = Duration::from_secs(15);
 const XCRUN_TOOL: &str = r#"T='@TOOLS@'
 slow() { [ ! -e "$T/slow" ] || /bin/sleep "$(/bin/cat "$T/slow")"; }
+shutting() { [ -e "$T/shutting" ] && read -r u _ < "$T/shutting" && [ "$u" = "$1" ]; }
+if [ -e "$T/shutting" ] && read -r u at < "$T/shutting" && [ "$(/bin/date +%s)" -ge "$at" ] \
+    && /bin/mv "$T/shutting" "$T/landing.$$" 2>/dev/null; then
+    /usr/bin/grep -vx "$u" "$T/booted" > "$T/booted.$$"
+    /bin/mv "$T/booted.$$" "$T/booted"
+    /bin/rm -f "$T/landing.$$"
+    echo "off $u" >> "$T/calls"
+fi
 case "$1 $2" in
 "devicectl list")
     while [ $# -gt 1 ]; do [ "$1" = --json-output ] && exec /bin/cp '@FIXTURE@' "$2"; shift; done ;;
@@ -46,6 +54,7 @@ case "$1 $2" in
         while read -r udid flag; do
             state=Shutdown
             ! /usr/bin/grep -qx "$udid" "$T/booted" 2>/dev/null || state=Booted
+            ! shutting "$udid" || state='Shutting Down'
             available=true
             [ "$flag" != unavailable ] || available=false
             printf '%s{"udid": "%s", "isAvailable": %s, "state": "%s", "name": "Test Sim"}' \
@@ -56,6 +65,10 @@ case "$1 $2" in
     printf ']}}\n'
     exit 0 ;;
 "simctl boot")
+    if shutting "$3"; then
+        echo "Unable to boot device in current state: Shutting Down" >&2
+        exit 149
+    fi
     echo "$3" >> "$T/booted"
     exit 0 ;;
 "simctl shutdown")
@@ -70,23 +83,43 @@ case "$1 $2" in
         echo "An error was encountered processing the command (code=164)" >&2
         exit 164
     fi
+    if shutting "$3"; then
+        echo "Unable to shutdown device in current state: Shutting Down" >&2
+        exit 149
+    fi
     if ! /usr/bin/grep -qx "$3" "$T/booted" 2>/dev/null; then
         echo "Unable to shutdown device in current state: Shutdown" >&2
         exit 149
     fi
-    /usr/bin/grep -vx "$3" "$T/booted" > "$T/booted.new"
-    /bin/mv "$T/booted.new" "$T/booted"
-    echo "off $3" >> "$T/calls"
+    if [ -e "$T/transit" ]; then
+        echo "$3 $(($(/bin/date +%s) + $(/bin/cat "$T/transit")))" > "$T/shutting"
+        /bin/rm -f "$T/transit"
+    else
+        /usr/bin/grep -vx "$3" "$T/booted" > "$T/booted.new"
+        /bin/mv "$T/booted.new" "$T/booted"
+        echo "off $3" >> "$T/calls"
+    fi
     [ ! -e "$T/hang" ] || /bin/sleep 60
     exit 0 ;;
 esac
 exit 64"#;
+const EMULATOR_GONE: &str = r#"dying() { [ -e "$T/dying" ] && read -r d _ how < "$T/dying" && [ "$d" = "$1" ]; }
+if [ -e "$T/dying" ] && read -r d at _ < "$T/dying" && [ "$(/bin/date +%s)" -ge "$at" ] \
+    && /bin/mv "$T/dying" "$T/gone.$$" 2>/dev/null; then
+    /usr/bin/awk -v s="$d" '$1 != s' "$T/emulators" > "$T/emulators.$$"
+    /bin/mv "$T/emulators.$$" "$T/emulators"
+    /bin/rm -f "$T/gone.$$"
+    echo "gone $d" >> "$T/calls"
+fi"#;
 const ADB_TOOL: &str = r#"T='@TOOLS@'
+@GONE@
 if [ "$*" = "devices -l" ]; then
     /bin/cat '@FIXTURE@'
     if [ -e "$T/emulators" ]; then
         while read -r serial avd; do
-            echo "$serial          device product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 transport_id:9"
+            state=device
+            ! dying "$serial" || [ "$how" = "device-console" ] || state=offline
+            echo "$serial          $state product:sdk_gphone64_arm64 model:sdk_gphone64_arm64 transport_id:9"
         done < "$T/emulators"
     fi
     exit 0
@@ -95,7 +128,7 @@ fi
 serial=$2
 shift 2
 avd=$(/usr/bin/awk -v s="$serial" '$1 == s { print $2 }' "$T/emulators" 2>/dev/null)
-if [ -z "$avd" ]; then
+if [ -z "$avd" ] || { dying "$serial" && [ "$how" = offline-silent ]; }; then
     echo "error: could not connect to TCP port ${serial#emulator-}: Connection refused" >&2
     exit 1
 fi
@@ -104,18 +137,31 @@ case "$*" in
     printf '%s\r\nOK\r\n' "$avd"
     exit 0 ;;
 "emu kill")
-    /usr/bin/awk -v s="$serial" '$1 != s' "$T/emulators" > "$T/emulators.new"
-    /bin/mv "$T/emulators.new" "$T/emulators"
+    if dying "$serial"; then
+        :
+    elif [ -e "$T/linger" ]; then
+        read -r secs how < "$T/linger"
+        echo "$serial $(($(/bin/date +%s) + secs)) $how" > "$T/dying"
+        /bin/rm -f "$T/linger"
+    else
+        /usr/bin/awk -v s="$serial" '$1 != s' "$T/emulators" > "$T/emulators.new"
+        /bin/mv "$T/emulators.new" "$T/emulators"
+    fi
     printf 'OK: killing emulator, bye bye\r\nOK\r\n'
     exit 0 ;;
 esac
 exit 64"#;
 const EMULATOR_TOOL: &str = r#"T='@TOOLS@'
+@GONE@
 case "$1" in
 -list-avds)
     [ ! -e "$T/avds" ] || /bin/cat "$T/avds"
     exit 0 ;;
 -avd)
+    if /usr/bin/awk -v a="$2" '$2 == a { found = 1 } END { exit !found }' "$T/emulators" 2>/dev/null; then
+        echo "ERROR | Running multiple emulators with the same AVD is an experimental feature." >&2
+        exit 1
+    fi
     n=$(/bin/cat "$T/emulators" 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')
     echo "emulator-$((5556 + 2 * n)) $2" >> "$T/emulators"
     exit 0 ;;
@@ -476,6 +522,7 @@ impl Sandbox {
                 fs::write(&path, text).expect("write a fake tool fixture");
             }
             let body = body
+                .replace("@GONE@", EMULATOR_GONE)
                 .replace("@TOOLS@", &dir.display().to_string())
                 .replace("@FIXTURE@", &path.display().to_string());
             fake_tool(&dir.join(name), &calls, &body);
@@ -2006,7 +2053,7 @@ fn a_simulator_that_never_shuts_down_blocks_no_seat_and_counts_until_a_sweep_see
     assert_eq!(holder.exit_code(), Some(0), "{}", holder.stderr());
 }
 
-fn a_seat_gets_the_simulator_only_after_its_shutdown_ended(sandbox: &Sandbox) {
+fn a_seat_gets_the_simulator_only_once_it_is_off(sandbox: &Sandbox, limit: Duration) {
     let script = format!("{}; {}", boot(SIM), held("next"));
     let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
     assert!(
@@ -2016,7 +2063,7 @@ fn a_seat_gets_the_simulator_only_after_its_shutdown_ended(sandbox: &Sandbox) {
         next.stderr()
     );
     assert!(
-        within(SLOW, || sandbox.started() == ["next"]),
+        within(limit, || sandbox.started() == ["next"]),
         "{}",
         next.stderr()
     );
@@ -2026,6 +2073,11 @@ fn a_seat_gets_the_simulator_only_after_its_shutdown_ended(sandbox: &Sandbox) {
         .iter()
         .rposition(|call| *call == booted)
         .expect("next booted the simulator");
+    assert!(
+        calls[..handed].contains(&format!("off {SIM}")),
+        "next got the simulator before it was off:\n{}",
+        calls.join("\n")
+    );
     let count = |prefix: &str| {
         calls[..handed]
             .iter()
@@ -2075,7 +2127,7 @@ fn a_sweep_dying_mid_shutdown(signal: &str) {
     sweep.0.wait().expect("wait for maitred clean");
     let status = sandbox.status();
     assert!(status.contains("남은 끄기 도구"), "{status}");
-    a_seat_gets_the_simulator_only_after_its_shutdown_ended(&sandbox);
+    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
 }
 
 #[test]
@@ -2134,7 +2186,7 @@ fn a_build_seat_terminated_mid_shutdown_hands_the_simulator_over_only_after_its_
     );
     assert!(kill("-TERM", &build.pid()));
     build.wait(LIMIT).expect("the build seat ends");
-    a_seat_gets_the_simulator_only_after_its_shutdown_ended(&sandbox);
+    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
 }
 
 #[test]
@@ -2171,6 +2223,171 @@ fn a_shutdown_that_outlives_the_tool_timeout_is_read_back_before_a_seat_gets_the
     sandbox.release("next");
     assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
     assert_eq!(sandbox.lines("tools/booted"), [SIM]);
+}
+
+#[test]
+fn a_simulator_still_shutting_down_when_the_tool_times_out_is_handed_over_only_once_off() {
+    let sandbox = simulators("sim-timeout-shutting");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/transit", &["33"]);
+    sandbox.write("tools/hang", &["1"]);
+    let _sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, Duration::from_secs(45));
+}
+
+#[test]
+fn a_mark_taken_over_while_the_simulator_is_still_shutting_down_holds_it_until_it_is_off() {
+    let sandbox = simulators("sim-orphan-shutting");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/slow-shutdown", &["1"]);
+    sandbox.write("tools/transit", &["4"]);
+    let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    assert!(kill("-KILL", &sweep.0.id().to_string()));
+    sweep.0.wait().expect("wait for maitred clean");
+    let ended = format!("ended simctl shutdown {SIM}");
+    assert!(
+        within(SLOW, || sandbox.lines("tools/calls").contains(&ended)),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
+}
+
+#[test]
+fn a_simulator_still_shutting_down_past_the_deadline_stays_blocked_until_a_later_sweep_sees_it_off()
+{
+    let sandbox = simulators("sim-unsettled");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/transit", &["36"]);
+    let out = sandbox.cleaner(true).output().expect("run maitred clean");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(SIM) && stderr.contains("꺼지지 않았습니다"),
+        "{stdout}{stderr}"
+    );
+    let status = sandbox.status();
+    assert!(
+        status
+            .lines()
+            .any(|line| line.contains(SIM) && line.contains("꺼지는 중")),
+        "{status}"
+    );
+    a_seat_gets_the_simulator_only_once_it_is_off(&sandbox, SLOW);
+}
+
+#[test]
+fn a_seat_waits_until_a_simulator_someone_is_shutting_down_is_off_before_claiming_it() {
+    let sandbox = simulators("sim-claim-shutting");
+    sandbox.write("tools/booted", &[SIM]);
+    sandbox.write("tools/shutting", &[&format!("{SIM} {}", unix_now() + 3)]);
+    let script = format!("{}; {}", boot(SIM), held("next"));
+    let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
+    assert!(
+        within(SLOW, || sandbox.started() == ["next"]),
+        "{}",
+        next.stderr()
+    );
+    let calls = sandbox.lines("tools/calls");
+    let at = |line: String| calls.iter().position(|call| *call == line);
+    let off = at(format!("off {SIM}"));
+    let booted = at(format!("simctl boot {SIM}"));
+    assert!(
+        off.is_some_and(|off| booted.is_some_and(|booted| off < booted)),
+        "next booted the simulator before it was off:\n{}",
+        calls.join("\n")
+    );
+
+    sandbox.release("next");
+    assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
+    assert_eq!(sandbox.lines("tools/booted"), [SIM]);
+    let report = sandbox.report();
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert_eq!(
+        field(&devices[0], "managed").to_string(),
+        "true",
+        "{report}"
+    );
+}
+
+fn an_emulator_lingering_after_emu_kill(name: &str, how: &str) {
+    let sandbox = Sandbox::new(name, 4, &[("android-emu", 2)]);
+    sandbox.connected();
+    sandbox.write("tools/avds", &[AVD]);
+    let mut lend = sandbox.seat_on("lend", AVD, "android-emu", &start(AVD));
+    assert_eq!(lend.exit_code(), Some(0), "{}", lend.stderr());
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/linger", &[&format!("3 {how}")]);
+    let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
+    assert!(
+        within(SLOW, || !sandbox.shutdowns().is_empty()),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    let script = format!("{}; {}", start(AVD), held("next"));
+    let mut next = sandbox.seat_on("next", AVD, "android-emu", &script);
+    assert!(
+        within(SLOW, || sandbox.started() == ["next"]),
+        "{}",
+        next.stderr()
+    );
+    assert!(sweep.0.wait().expect("wait for maitred clean").success());
+    let calls = sandbox.lines("tools/calls");
+    let gone = calls.iter().position(|call| call == "gone emulator-5556");
+    let started = calls
+        .iter()
+        .rposition(|call| *call == format!("-avd {AVD}"));
+    assert!(
+        gone.is_some_and(|gone| started.is_some_and(|started| gone < started)),
+        "next started its emulator before the killed one was gone:\n{}",
+        calls.join("\n")
+    );
+
+    sandbox.release("next");
+    assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
+    assert_eq!(
+        sandbox.lines("tools/emulators"),
+        [format!("emulator-5556 {AVD}")]
+    );
+    let report = sandbox.report();
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert_eq!(string(&devices[0], "type"), "emulator");
+    assert_eq!(
+        field(&devices[0], "managed").to_string(),
+        "true",
+        "{report}"
+    );
+}
+
+#[test]
+fn an_emulator_still_listed_after_emu_kill_is_handed_over_only_once_gone() {
+    an_emulator_lingering_after_emu_kill("emu-linger", "device-console");
+}
+
+#[test]
+fn an_emulator_listed_offline_after_emu_kill_is_handed_over_only_once_gone() {
+    an_emulator_lingering_after_emu_kill("emu-offline", "offline");
+}
+
+#[test]
+fn an_emulator_whose_console_closed_after_emu_kill_is_handed_over_only_once_gone() {
+    an_emulator_lingering_after_emu_kill("emu-silent", "offline-silent");
 }
 
 #[test]
