@@ -42,9 +42,42 @@ impl SystemMemory {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessId {
+    pub pid: u32,
+    pub start: u64,
+}
+
+impl ProcessId {
+    pub fn of(pid: u32) -> Option<Self> {
+        darwin::rusage(pid).map(|usage| Self {
+            pid,
+            start: usage.start,
+        })
+    }
+
+    pub fn footprint(self) -> Option<u64> {
+        darwin::rusage(self.pid)
+            .filter(|usage| usage.start == self.start)
+            .map(|usage| usage.footprint)
+    }
+
+    pub fn alive(self) -> bool {
+        self.footprint().is_some()
+    }
+
+    pub fn group_alive(self) -> bool {
+        if darwin::group_pids(self.pid).is_empty() {
+            return false;
+        }
+        darwin::rusage(self.pid).is_none_or(|usage| usage.start == self.start)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessUsage {
     pub pid: u32,
+    pub start: u64,
     pub name: String,
     pub footprint: u64,
     pub lifetime_max: u64,
@@ -123,6 +156,7 @@ impl ProcessTree {
             }
             processes.push(ProcessUsage {
                 pid,
+                start,
                 name: darwin::name(pid).unwrap_or_else(|| "?".to_owned()),
                 footprint: usage.footprint,
                 lifetime_max: usage.lifetime_max,
@@ -169,6 +203,10 @@ pub fn spawn(cmd: &mut Command) -> Result<Running, RunError> {
 }
 
 impl Running {
+    pub fn group(&self) -> Option<ProcessId> {
+        ProcessId::of(self.child.id())
+    }
+
     pub fn wait(
         mut self,
         interval: Duration,
