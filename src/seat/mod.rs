@@ -1,5 +1,6 @@
 mod config;
 mod costs;
+mod device;
 mod state;
 
 use std::collections::HashMap;
@@ -25,8 +26,8 @@ const CLEAN: &str = "maitred clean:";
 const POLL: Duration = Duration::from_millis(200);
 const INTERVAL: Duration = Duration::from_millis(100);
 
-pub fn seat(task: String, cmd: Vec<String>) -> ExitCode {
-    take_seat(task, &cmd).unwrap_or_else(|err| {
+pub fn seat(task: String, device: Option<String>, cmd: Vec<String>) -> ExitCode {
+    take_seat(task, device.as_deref(), &cmd).unwrap_or_else(|err| {
         eprintln!("{SEAT} {err}");
         ExitCode::FAILURE
     })
@@ -46,12 +47,15 @@ pub fn costs(delete: bool) -> ExitCode {
     })
 }
 
-fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
+fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitCode, String> {
     let (program, rest) = cmd.split_first().ok_or("실행할 명령이 없습니다")?;
     let dir = StateDir::locate(SEAT)?;
     let config = Config::load(dir.config())?;
     let default = config.cost(&task)?;
     let forced = forced_pressure(&dir)?;
+    if let Some(id) = device {
+        device::find(id, &dir)?;
+    }
     let total = system_memory()?.total;
     let budget = config.budget(total);
     let machine = machine(total)?;

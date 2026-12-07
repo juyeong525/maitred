@@ -1,6 +1,7 @@
 mod clean;
 mod exit;
 mod git;
+mod json;
 mod measure;
 mod memory;
 mod seat;
@@ -21,6 +22,9 @@ struct Cli {
 enum Command {
     /// 자리가 나면 명령을 실행, 없으면 대기
     Seat {
+        /// 잠글 실기기 (iOS UDID 또는 adb 시리얼)
+        #[arg(long, value_name = "ID")]
+        device: Option<String>,
         /// 작업 종류 (예: ios-build)
         task: String,
         /// 자리가 나면 실행할 명령
@@ -42,7 +46,7 @@ enum Command {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Seat { task, cmd } => seat::seat(task, cmd),
+        Command::Seat { device, task, cmd } => seat::seat(task, device, cmd),
         Command::Queue => seat::queue(),
         Command::Status => not_implemented("status"),
         Command::Measure(args) => measure::run(args),
