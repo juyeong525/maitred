@@ -54,7 +54,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     let forced = forced_pressure(&dir)?;
     let total = system_memory()?.total;
     let budget = config.budget(total);
-    let device = device(total)?;
+    let machine = machine(total)?;
     let id = ProcessId::of(process::id()).ok_or("자기 프로세스를 읽지 못했습니다")?;
     let mut seat = Seat {
         id,
@@ -86,7 +86,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
         .max()
         .unwrap_or(0)
         + 1;
-    seat.bundle.memory = cost(&locked, &device, &seat.kind, default)?;
+    seat.bundle.memory = cost(&locked, &machine, &seat.kind, default)?;
     locked.write_seat(&seat)?;
     drop(locked);
 
@@ -100,7 +100,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
             drop(locked);
             return Ok(exec(program, rest));
         }
-        let memory = cost(&locked, &device, &seat.kind, default)?;
+        let memory = cost(&locked, &machine, &seat.kind, default)?;
         if memory != seat.bundle.memory || !records.seats.iter().any(|other| other.id == seat.id) {
             seat.bundle.memory = memory;
             locked.write_seat(&seat)?;
@@ -143,7 +143,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     });
     if let Err(err) = dir
         .lock()
-        .and_then(|locked| leave(&locked, &seat, &device, run.as_ref().ok()))
+        .and_then(|locked| leave(&locked, &seat, &machine, run.as_ref().ok()))
     {
         eprintln!("{SEAT} {err}");
     }
@@ -154,7 +154,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     }
 }
 
-fn leave(locked: &Locked, seat: &Seat, device: &str, run: Option<&Run>) -> Result<(), String> {
+fn leave(locked: &Locked, seat: &Seat, machine: &str, run: Option<&Run>) -> Result<(), String> {
     if let Some(run) = run {
         for process in &run.leftover.processes {
             locked.write_daemon(&Daemon {
@@ -166,29 +166,29 @@ fn leave(locked: &Locked, seat: &Seat, device: &str, run: Option<&Run>) -> Resul
                 kind: seat.kind.clone(),
             })?;
         }
-        if let Err(err) = calibrate(locked, device, &seat.kind, run.peak_lifetime_max) {
+        if let Err(err) = calibrate(locked, machine, &seat.kind, run.peak_lifetime_max) {
             eprintln!("{SEAT} {err}");
         }
     }
     locked.remove_seat(seat.id.pid)
 }
 
-fn calibrate(locked: &Locked, device: &str, kind: &Kind, peak: u64) -> Result<(), String> {
+fn calibrate(locked: &Locked, machine: &str, kind: &Kind, peak: u64) -> Result<(), String> {
     let mut costs = locked.costs()?;
-    if costs.raise(device, kind, peak, unix_now()) {
+    if costs.raise(machine, kind, peak, unix_now()) {
         locked.save_costs(&costs)?;
     }
     Ok(())
 }
 
-fn cost(locked: &Locked, device: &str, kind: &Kind, default: u64) -> Result<u64, String> {
+fn cost(locked: &Locked, machine: &str, kind: &Kind, default: u64) -> Result<u64, String> {
     Ok(locked
         .costs()?
-        .peak(device, kind)
+        .peak(machine, kind)
         .map_or(default, |peak| peak.bytes.max(default)))
 }
 
-fn device(total: u64) -> Result<String, String> {
+fn machine(total: u64) -> Result<String, String> {
     let cores = memory::cores().map_err(|err| err.to_string())?;
     Ok(format!("{cores} cores, {}", size::human(total)))
 }
@@ -212,11 +212,11 @@ fn project() -> Result<String, String> {
 
 fn recorded_costs(delete: bool) -> Result<ExitCode, String> {
     let dir = StateDir::locate(CLEAN)?;
-    let device = device(system_memory()?.total)?;
+    let machine = machine(system_memory()?.total)?;
     let project = project()?;
     let locked = dir.lock()?;
     let mut costs = locked.costs()?;
-    let Some(block) = costs.forget(&device, &project) else {
+    let Some(block) = costs.forget(&machine, &project) else {
         println!("기록된 비용 없음");
         return Ok(ExitCode::SUCCESS);
     };

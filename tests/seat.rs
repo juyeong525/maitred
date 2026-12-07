@@ -58,7 +58,7 @@ fn memsize() -> u64 {
     sysctl("hw.memsize")
 }
 
-fn device() -> String {
+fn machine() -> String {
     format!(
         "{} cores, {:.1}G",
         sysctl("hw.ncpu"),
@@ -663,14 +663,14 @@ fn a_project_without_a_record_waits_with_the_default_cost() {
 }
 
 #[test]
-fn a_finished_seat_records_its_peak_for_this_device_and_project() {
+fn a_finished_seat_records_its_peak_for_this_machine_and_project() {
     let sandbox = Sandbox::sized("record", GIB, &[("job", 32 * MIB)]);
     let (start, end) = sandbox.run("job", &sandbox.dir, &format!("{DD} | /bin/sleep 0.5"));
 
     let blocks = sandbox.blocks();
     assert_eq!(blocks.len(), 1, "{}", sandbox.read("costs"));
     let block = &blocks[0];
-    assert_eq!(block["device"], device());
+    assert_eq!(block["device"], machine());
     assert_eq!(block["project"], canonical(&sandbox.dir));
     let peak = number(block, "peak.job");
     assert!((64 * MIB..128 * MIB).contains(&peak), "peak {peak}");
