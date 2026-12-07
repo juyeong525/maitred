@@ -1801,6 +1801,29 @@ fn an_ios_sim_seat_leaves_its_simulator_running_and_borrowed() {
 }
 
 #[test]
+fn an_emulator_an_android_emu_seat_started_in_its_tree_is_counted_once() {
+    let sandbox = Sandbox::new("emu-borrow", 8, &[("android-emu", 2)]);
+    sandbox.connected();
+    sandbox.write("tools/avds", &[AVD]);
+    let script = format!("{}; /bin/sleep 30 & echo $! > emulator.pid", start(AVD));
+    let mut lend = sandbox.seat_on("lend", AVD, "android-emu", &script);
+    assert_eq!(lend.exit_code(), Some(0), "{}", lend.stderr());
+    let report = sandbox.report();
+    kill("-KILL", sandbox.read("emulator.pid").trim());
+    assert!(
+        sandbox.shutdowns().is_empty(),
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    assert_eq!(list(&report, "daemons").len(), 1, "{report}");
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert_eq!(string(&devices[0], "type"), "emulator");
+    assert_eq!(string(&devices[0], "id"), AVD);
+    assert_eq!(uint(&report, "used"), 2 * GIB, "{report}");
+}
+
+#[test]
 fn an_idle_borrowed_simulator_is_shut_down_after_the_threshold() {
     let sandbox = simulators("sim-idle");
     sandbox.set("idle = 2s");

@@ -423,20 +423,22 @@ fn usage<'a>(records: &'a Records, seated: impl Iterator<Item = &'a Seat>) -> u6
             let row = record.device.form.row()?;
             Some((record.kind.project.as_str(), row, record.memory))
         });
-    let mut kinds: HashMap<(&str, &str), (u64, u64)> = HashMap::new();
-    for (project, task, bytes) in daemons.chain(devices).chain(borrowed) {
-        let footprint = &mut kinds.entry((project, task)).or_default().0;
-        *footprint = footprint.saturating_add(bytes);
+    let mut kinds: HashMap<(&str, &str), [u64; 3]> = HashMap::new();
+    let mut add = |project, task, slot: usize, bytes: u64| {
+        let total = &mut kinds.entry((project, task)).or_default()[slot];
+        *total = total.saturating_add(bytes);
+    };
+    for (project, task, bytes) in daemons {
+        add(project, task, 0, bytes);
+    }
+    for (project, task, bytes) in devices.chain(borrowed) {
+        add(project, task, 1, bytes);
     }
     for seat in &seated {
-        let reserved = &mut kinds
-            .entry((&seat.kind.project, &seat.kind.task))
-            .or_default()
-            .1;
-        *reserved = reserved.saturating_add(seat.bundle.memory);
+        add(&seat.kind.project, &seat.kind.task, 2, seat.bundle.memory);
     }
-    kinds.values().fold(0, |sum, &(footprint, reserved)| {
-        sum.saturating_add(footprint.max(reserved))
+    kinds.values().fold(0, |sum, &[daemon, device, reserved]| {
+        sum.saturating_add(daemon.max(device).max(reserved))
     })
 }
 
