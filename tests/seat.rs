@@ -1739,7 +1739,6 @@ fn a_running_emulator_serial_is_its_avds_alias_and_shares_its_lock() {
 }
 
 #[test]
-#[ignore = "#8 claim 구현 전"]
 fn a_simulator_a_build_seat_booted_is_shut_down_once_when_the_seat_ends() {
     let sandbox = simulators("sim-build");
     let mut build = sandbox.seat_on("build", SIM, "ios-build", &boot(SIM));
@@ -1752,7 +1751,6 @@ fn a_simulator_a_build_seat_booted_is_shut_down_once_when_the_seat_ends() {
 }
 
 #[test]
-#[ignore = "#8 claim 구현 전"]
 fn an_emulator_a_build_seat_started_is_killed_once_when_the_seat_ends() {
     let sandbox = Sandbox::new("emu-build", 8, &[("gradle-build", 1)]);
     sandbox.connected();

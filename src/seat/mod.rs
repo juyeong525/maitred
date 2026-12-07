@@ -1,3 +1,4 @@
+mod borrow;
 mod config;
 mod costs;
 mod device;
@@ -18,6 +19,7 @@ use crate::exit;
 use crate::git;
 use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
 use crate::size;
+use borrow::End;
 use config::Config;
 use costs::Costs;
 use device::Tools;
@@ -143,6 +145,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         );
     }
 
+    let claimed = borrow::claim(&dir, &seat, &tools, say);
     let run = memory::spawn(Command::new(program).args(rest)).and_then(|running| {
         if let Some(group) = running.group() {
             seat.group = Some(group);
@@ -152,11 +155,12 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         }
         running.wait(INTERVAL, |_| {})
     });
+    let end = borrow::end(&seat, claimed, &tools, say);
     if let Err(err) = dir
         .lock()
-        .and_then(|locked| leave(&locked, &seat, &machine, run.as_ref().ok()))
+        .and_then(|locked| leave(&locked, &seat, &machine, run.as_ref().ok(), end))
     {
-        eprintln!("{SEAT} {err}");
+        say(&err);
     }
     match run {
         Ok(run) => Ok(exit::status(run.status)),
@@ -165,7 +169,17 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     }
 }
 
-fn leave(locked: &Locked, seat: &Seat, machine: &str, run: Option<&Run>) -> Result<(), String> {
+fn say(line: &str) {
+    eprintln!("{SEAT} {line}");
+}
+
+fn leave(
+    locked: &Locked,
+    seat: &Seat,
+    machine: &str,
+    run: Option<&Run>,
+    end: End,
+) -> Result<(), String> {
     if let Some(run) = run {
         for process in &run.leftover.processes {
             locked.write_daemon(&Daemon {
@@ -178,9 +192,10 @@ fn leave(locked: &Locked, seat: &Seat, machine: &str, run: Option<&Run>) -> Resu
             })?;
         }
         if let Err(err) = calibrate(locked, machine, &seat.kind, run.peak_lifetime_max) {
-            eprintln!("{SEAT} {err}");
+            say(&err);
         }
     }
+    borrow::release(locked, seat, end)?;
     locked.remove_seat(seat.id.pid)
 }
 
@@ -364,8 +379,20 @@ fn usage<'a>(records: &'a Records, seated: impl Iterator<Item = &'a Seat>) -> u6
             held.memory,
         ))
     });
+    let borrowed = records
+        .borrowed
+        .iter()
+        .filter(|record| {
+            !seated
+                .iter()
+                .any(|seat| seat.device() == Some(&record.device))
+        })
+        .filter_map(|record| {
+            let row = record.device.form.row()?;
+            Some((record.kind.project.as_str(), row, record.memory))
+        });
     let mut kinds: HashMap<(&str, &str), (u64, u64)> = HashMap::new();
-    for (project, task, bytes) in daemons.chain(devices) {
+    for (project, task, bytes) in daemons.chain(devices).chain(borrowed) {
         let footprint = &mut kinds.entry((project, task)).or_default().0;
         *footprint = footprint.saturating_add(bytes);
     }

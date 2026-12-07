@@ -44,6 +44,7 @@ struct Connected {
 struct Simulator {
     udid: String,
     available: bool,
+    booted: bool,
 }
 
 impl Form {
@@ -68,6 +69,53 @@ impl Form {
             .into_iter()
             .find(|form| form.as_str() == text)
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "실기기",
+            Self::Simulator => "시뮬레이터",
+            Self::Emulator => "에뮬레이터",
+        }
+    }
+}
+
+pub fn running(device: &Device, tools: &Tools) -> Result<bool, String> {
+    match device.form {
+        Form::Physical => Ok(false),
+        Form::Simulator => Ok(simulators(&tools.xcrun)?
+            .iter()
+            .any(|sim| sim.udid == device.id && sim.booted)),
+        Form::Emulator => Ok(serial(&device.id, tools)?.is_some()),
+    }
+}
+
+pub fn shutdown(device: &Device, tools: &Tools) -> Result<(), String> {
+    let id = device.id.as_str();
+    match device.form {
+        Form::Physical => return Ok(()),
+        Form::Simulator => run(
+            "xcrun",
+            &tools.xcrun,
+            &["simctl", "shutdown", id].map(OsStr::new),
+        ),
+        Form::Emulator => match serial(id, tools)? {
+            Some(serial) => run(
+                "adb",
+                &tools.adb,
+                &["-s", serial.as_str(), "emu", "kill"].map(OsStr::new),
+            ),
+            None => return Ok(()),
+        },
+    }
+    .map(drop)
+}
+
+fn serial(avd: &str, tools: &Tools) -> Result<Option<String>, String> {
+    let text = attached(&tools.adb)?;
+    Ok(listed(&text)
+        .filter_map(emulator_serial)
+        .find(|serial| avd_name(&tools.adb, serial).as_deref() == Some(avd))
+        .map(str::to_owned))
 }
 
 pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
@@ -277,6 +325,7 @@ fn simulator(entry: &Json) -> Option<Simulator> {
     Some(Simulator {
         udid: text(entry, &["udid"])?.to_owned(),
         available: matches!(entry.get("isAvailable"), Some(Json::Scalar(flag)) if flag == "true"),
+        booted: text(entry, &["state"])? != "Shutdown",
     })
 }
 

@@ -54,9 +54,19 @@ pub struct Leftover {
     pub footprint: u64,
 }
 
+#[derive(Clone)]
+pub struct Borrowed {
+    pub device: Device,
+    pub kind: Kind,
+    pub memory: u64,
+    pub since: u64,
+    pub owner: Option<ProcessId>,
+}
+
 pub struct Records {
     pub seats: Vec<Seat>,
     pub leftover: Vec<Leftover>,
+    pub borrowed: Vec<Borrowed>,
 }
 
 pub enum Reason {
@@ -171,6 +181,43 @@ impl Daemon {
     }
 }
 
+impl Borrowed {
+    fn parse(text: &str) -> Option<Self> {
+        let fields = Fields::parse(text)?;
+        let form = Form::parse(fields.get("type")?).filter(|form| form.row().is_some())?;
+        Some(Self {
+            device: Device {
+                form,
+                id: fields.get("id")?.to_owned(),
+            },
+            kind: fields.kind()?,
+            memory: fields.number("memory")?,
+            since: fields.number("since")?,
+            owner: fields.optional_id("owner_pid", "owner_start")?,
+        })
+    }
+
+    fn render(&self) -> String {
+        let mut pairs = vec![
+            ("type", self.device.form.as_str().to_owned()),
+            ("id", self.device.id.clone()),
+            ("project", self.kind.project.clone()),
+            ("task", self.kind.task.clone()),
+            ("memory", self.memory.to_string()),
+            ("since", self.since.to_string()),
+        ];
+        if let Some(owner) = self.owner {
+            pairs.push(("owner_pid", owner.pid.to_string()));
+            pairs.push(("owner_start", owner.start.to_string()));
+        }
+        render(&pairs)
+    }
+}
+
+fn borrowed_name(device: &Device) -> String {
+    format!("{}-{}", device.form.as_str(), device.id)
+}
+
 struct Fields<'a>(HashMap<&'a str, &'a str>);
 
 impl<'a> Fields<'a> {
@@ -267,8 +314,12 @@ impl StateDir {
         self.root.join("daemons")
     }
 
+    fn borrowed(&self) -> PathBuf {
+        self.root.join("borrowed")
+    }
+
     pub fn lock(&self) -> Result<Locked<'_>, String> {
-        for dir in [self.seats(), self.daemons()] {
+        for dir in [self.seats(), self.daemons(), self.borrowed()] {
             fs::create_dir_all(&dir).map_err(context(&dir))?;
         }
         let path = self.root.join("lock");
@@ -359,12 +410,20 @@ impl Locked<'_> {
         write(&self.dir.root, "costs", &costs.render())
     }
 
+    pub fn write_borrowed(&self, borrowed: &Borrowed) -> Result<(), String> {
+        write(
+            &self.dir.borrowed(),
+            &borrowed_name(&borrowed.device),
+            &borrowed.render(),
+        )
+    }
+
     pub fn remove_seat(&self, pid: u32) -> Result<(), String> {
-        let path = self.dir.seats().join(pid.to_string());
-        match fs::remove_file(&path) {
-            Err(err) if err.kind() != ErrorKind::NotFound => Err(context(&path)(err)),
-            _ => Ok(()),
-        }
+        delete(&self.dir.seats().join(pid.to_string()))
+    }
+
+    pub fn remove_borrowed(&self, device: &Device) -> Result<(), String> {
+        delete(&self.dir.borrowed().join(borrowed_name(device)))
     }
 }
 
@@ -389,11 +448,23 @@ fn scan(dir: &StateDir) -> Result<Scan, String> {
             None => mark(path, Reason::Unreadable),
         }
     }
+    let mut borrowed = Vec::new();
+    for path in entries(&dir.root, "borrowed")? {
+        match read(&dir.root.join(&path), Borrowed::parse) {
+            Some(record) => borrowed.push(record),
+            None => mark(path, Reason::Unreadable),
+        }
+    }
     seats.sort_by_key(|seat| seat.ticket);
     leftover.sort_by_key(|leftover| leftover.daemon.id.pid);
+    borrowed.sort_by_key(|record| borrowed_name(&record.device));
     stale.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Scan {
-        records: Records { seats, leftover },
+        records: Records {
+            seats,
+            leftover,
+            borrowed,
+        },
         stale,
     })
 }
@@ -430,6 +501,13 @@ fn write(dir: &Path, name: &str, text: &str) -> Result<(), String> {
 
 fn remove(path: &Path) {
     let _ = fs::remove_file(path);
+}
+
+fn delete(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != ErrorKind::NotFound => Err(context(path)(err)),
+        _ => Ok(()),
+    }
 }
 
 fn context(path: &Path) -> impl Fn(io::Error) -> String + '_ {
