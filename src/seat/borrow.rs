@@ -1,6 +1,11 @@
+use std::process;
+
+use super::config::Config;
 use super::device::{self, Device, Tools};
-use super::state::{Borrowed, Locked, Seat, StateDir};
-use super::unix_now;
+use super::state::{Borrowed, Locked, Records, Seat, StateDir};
+use super::status::parked;
+use super::{CLEAN, elapsed, holder_of, unix_now};
+use crate::memory::ProcessId;
 
 pub enum End {
     Gone,
@@ -25,6 +30,7 @@ pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) -> bool 
                 memory: held.memory,
                 since: unix_now(),
                 owner: Some(seat.id),
+                closer: None,
             };
             match dir
                 .lock()
@@ -50,13 +56,14 @@ pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) -> bool 
 
 pub fn end(seat: &Seat, claimed: bool, tools: &Tools, say: fn(&str)) -> End {
     match &seat.bundle.device {
-        Some(held) if claimed => close(
-            &held.device,
-            keeps(&held.device, &seat.kind.task),
-            &format!("{} 끝남", seat.kind.task),
-            tools,
-            say,
-        ),
+        Some(held) if claimed => {
+            let keep = keeps(&held.device, &seat.kind.task);
+            let why = format!("{} 끝남", seat.kind.task);
+            close(&held.device, keep, &why, tools, say).unwrap_or_else(|err| {
+                say(&err);
+                End::Idle
+            })
+        }
         _ => End::Theirs,
     }
 }
@@ -74,6 +81,7 @@ pub fn release(locked: &Locked, seat: &Seat, end: End) -> Result<(), String> {
             memory: held.memory,
             since: now,
             owner: None,
+            closer: None,
         }),
         End::Theirs => {
             let records = locked.load()?;
@@ -92,22 +100,156 @@ pub fn release(locked: &Locked, seat: &Seat, end: End) -> Result<(), String> {
     }
 }
 
+pub fn due(records: &Records, idle: u64, now: u64) -> impl Iterator<Item = &Borrowed> {
+    records
+        .borrowed
+        .iter()
+        .filter(move |record| is_due(records, record, idle, now))
+}
+
+pub fn is_due(records: &Records, record: &Borrowed, idle: u64, now: u64) -> bool {
+    record.closer.is_none()
+        && holder_of(records, &record.device.id).is_none()
+        && match record.owner {
+            Some(owner) => records.seats.iter().all(|seat| seat.id != owner),
+            None => now.saturating_sub(record.since) >= idle,
+        }
+}
+
+pub fn sweep(
+    dir: &StateDir,
+    idle: u64,
+    tools: &Tools,
+    me: ProcessId,
+    say: fn(&str),
+) -> Result<Vec<String>, String> {
+    let marked = mark(dir, idle, me)?;
+    if marked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = unix_now();
+    let mut failures = Vec::new();
+    let ends: Vec<(Borrowed, End)> = marked
+        .into_iter()
+        .map(|record| {
+            let (keep, why) = match record.owner {
+                Some(_) => (
+                    keeps(&record.device, &record.kind.task),
+                    format!("{} 끝남", record.kind.task),
+                ),
+                None => (
+                    false,
+                    format!("유휴 {}", elapsed(now.saturating_sub(record.since))),
+                ),
+            };
+            let end = close(&record.device, keep, &why, tools, say).unwrap_or_else(|err| {
+                failures.push(err);
+                End::Idle
+            });
+            (record, end)
+        })
+        .collect();
+
+    let locked = dir.lock()?;
+    let records = locked.load()?;
+    let now = unix_now();
+    for (record, end) in ends {
+        let mine = records
+            .borrowed
+            .iter()
+            .any(|current| current.device == record.device && current.closer == Some(me));
+        if !mine {
+            continue;
+        }
+        match end {
+            End::Gone => locked.remove_borrowed(&record.device)?,
+            End::Idle | End::Theirs => locked.write_borrowed(&Borrowed {
+                since: now,
+                owner: None,
+                closer: None,
+                ..record
+            })?,
+        }
+    }
+    Ok(failures)
+}
+
+pub fn devices(delete: bool) -> bool {
+    match borrowed(delete) {
+        Ok(failures) => {
+            for line in &failures {
+                eprintln!("{CLEAN} {line}");
+            }
+            failures.is_empty()
+        }
+        Err(err) => {
+            eprintln!("{CLEAN} {err}");
+            false
+        }
+    }
+}
+
+fn borrowed(delete: bool) -> Result<Vec<String>, String> {
+    let dir = StateDir::locate(CLEAN)?;
+    let records = dir.read()?.scan()?.records;
+    if records.borrowed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = Config::load(dir.config())?;
+    if delete {
+        let me = ProcessId::of(process::id()).ok_or("자기 프로세스를 읽지 못했습니다")?;
+        let tools = Tools::locate(&dir);
+        return sweep(&dir, config.idle, &tools, me, |line| println!("{line}"));
+    }
+    let now = unix_now();
+    let due: Vec<&Borrowed> = due(&records, config.idle, now).collect();
+    if due.is_empty() {
+        println!("끌 기기 없음");
+        return Ok(Vec::new());
+    }
+    println!("끌 기기 {}개", due.len());
+    for record in due {
+        println!("  {}", parked(record, &records, config.idle, now));
+    }
+    println!("끄려면 --delete");
+    Ok(Vec::new())
+}
+
+fn mark(dir: &StateDir, idle: u64, me: ProcessId) -> Result<Vec<Borrowed>, String> {
+    let locked = dir.lock()?;
+    let records = locked.load()?;
+    let marked: Vec<Borrowed> = due(&records, idle, unix_now())
+        .map(|record| Borrowed {
+            closer: Some(me),
+            ..record.clone()
+        })
+        .collect();
+    for record in &marked {
+        locked.write_borrowed(record)?;
+    }
+    Ok(marked)
+}
+
 fn keeps(device: &Device, task: &str) -> bool {
     device.form.row() == Some(task)
 }
 
-fn close(device: &Device, keep: bool, why: &str, tools: &Tools, say: fn(&str)) -> End {
+fn close(
+    device: &Device,
+    keep: bool,
+    why: &str,
+    tools: &Tools,
+    say: fn(&str),
+) -> Result<End, String> {
     let name = format!("{} {}", device.form.label(), device.id);
-    let closed = device::running(device, tools).and_then(|on| match (on, keep) {
-        (false, _) => Ok(End::Gone),
-        (true, true) => Ok(End::Idle),
-        (true, false) => device::shutdown(device, tools).map(|()| {
-            say(&format!("{name}를 껐습니다 ({why})"));
-            End::Gone
-        }),
-    });
-    closed.unwrap_or_else(|err| {
-        say(&format!("{name}를 끄지 못했습니다: {err}"));
-        End::Idle
-    })
+    let failed = |err| format!("{name}를 끄지 못했습니다: {err}");
+    if !device::running(device, tools).map_err(failed)? {
+        return Ok(End::Gone);
+    }
+    if keep {
+        return Ok(End::Idle);
+    }
+    device::shutdown(device, tools).map_err(failed)?;
+    say(&format!("{name}를 껐습니다 ({why})"));
+    Ok(End::Gone)
 }

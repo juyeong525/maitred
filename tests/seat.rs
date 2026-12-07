@@ -710,6 +710,15 @@ impl Drop for Sandbox {
     }
 }
 
+struct Sweep(Child);
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 struct Seat {
     child: Child,
     dir: PathBuf,
@@ -1793,7 +1802,6 @@ fn an_ios_sim_seat_leaves_its_simulator_running_and_borrowed() {
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
 fn an_idle_borrowed_simulator_is_shut_down_after_the_threshold() {
     let sandbox = simulators("sim-idle");
     sandbox.set("idle = 2s");
@@ -1815,7 +1823,6 @@ fn an_idle_borrowed_simulator_is_shut_down_after_the_threshold() {
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
 fn a_borrowed_simulator_a_seat_holds_is_never_shut_down() {
     let sandbox = simulators("sim-held");
     borrow(&sandbox);
@@ -1846,7 +1853,6 @@ fn a_borrowed_simulator_a_seat_holds_is_never_shut_down() {
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
 fn a_simulator_maitred_did_not_boot_is_never_shut_down() {
     let sandbox = simulators("sim-not-ours");
     sandbox.write("tools/booted", &[SIM, OTHER_SIM]);
@@ -1866,7 +1872,6 @@ fn a_simulator_maitred_did_not_boot_is_never_shut_down() {
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
 fn two_sweeps_at_once_shut_a_simulator_down_once() {
     let sandbox = simulators("sim-two-sweeps");
     borrow(&sandbox);
@@ -1891,7 +1896,6 @@ fn two_sweeps_at_once_shut_a_simulator_down_once() {
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
 fn a_simulator_whose_claiming_seat_was_killed_is_shut_down_by_the_next_sweep() {
     let sandbox = simulators("sim-killed");
     let script = format!("{}; {}", boot(SIM), held("killed"));
@@ -1917,41 +1921,45 @@ fn a_simulator_whose_claiming_seat_was_killed_is_shut_down_by_the_next_sweep() {
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
-fn a_slow_shutdown_delays_no_other_seat_or_status() {
+fn a_slow_simctl_delays_no_other_seat_or_status() {
     let sandbox = simulators("sim-slow");
     borrow(&sandbox);
     sandbox.set("idle = 0s");
     sandbox.write("tools/slow", &["4"]);
-    let mut sweep = sandbox.cleaner(true).spawn().expect("run maitred clean");
-    let shutdown = format!("simctl shutdown {SIM}");
-    assert!(
-        within(SLOW, || sandbox.shutdowns() == [shutdown.clone()]),
-        "{}",
-        sandbox.read("tools/calls")
-    );
-
+    let before = sandbox.lines("tools/calls").len();
+    let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
     let quick = Duration::from_millis(1500);
-    let begun = Instant::now();
-    let mut plain = sandbox.seat("plain", "job", "true");
-    assert_eq!(plain.exit_code(), Some(0), "{}", plain.stderr());
-    assert!(begun.elapsed() < quick, "seat took {:?}", begun.elapsed());
-    let begun = Instant::now();
-    sandbox.status();
-    assert!(begun.elapsed() < quick, "status took {:?}", begun.elapsed());
-    assert_eq!(
-        sandbox.lines("tools/booted"),
-        [SIM],
-        "the shutdown ended first"
-    );
+    for (phase, call) in ["simctl list", "simctl shutdown"].into_iter().enumerate() {
+        let inside = within(SLOW, || {
+            sandbox.lines("tools/calls")[before..]
+                .iter()
+                .any(|line| line.starts_with(call))
+        });
+        assert!(inside, "{}", sandbox.read("tools/calls"));
+        let begun = Instant::now();
+        let mut plain = sandbox.seat(&format!("plain{phase}"), "job", "true");
+        assert_eq!(plain.exit_code(), Some(0), "{}", plain.stderr());
+        assert!(
+            begun.elapsed() < quick,
+            "{call}: seat took {:?}",
+            begun.elapsed()
+        );
+        let begun = Instant::now();
+        sandbox.status();
+        assert!(
+            begun.elapsed() < quick,
+            "{call}: status took {:?}",
+            begun.elapsed()
+        );
+        assert_eq!(sandbox.lines("tools/booted"), [SIM], "{call} ended first");
+    }
 
-    assert!(sweep.wait().expect("wait for maitred clean").success());
-    assert_eq!(sandbox.shutdowns(), [shutdown]);
+    assert!(sweep.0.wait().expect("wait for maitred clean").success());
+    assert_eq!(sandbox.shutdowns(), [format!("simctl shutdown {SIM}")]);
     assert!(sandbox.lines("tools/booted").is_empty());
 }
 
 #[test]
-#[ignore = "#8 sweep 구현 전"]
 fn a_seat_waits_while_a_sweep_shuts_its_device_down() {
     let sandbox = simulators("sim-closing");
     borrow(&sandbox);
@@ -1965,7 +1973,7 @@ fn a_seat_waits_while_a_sweep_shuts_its_device_down() {
             .count()
     };
     let before = lists();
-    let mut sweep = sandbox.cleaner(true).spawn().expect("run maitred clean");
+    let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
     assert!(within(SLOW, || lists() > before));
 
     let script = format!("{}; echo start next >> trace", boot(SIM));
@@ -1977,7 +1985,7 @@ fn a_seat_waits_while_a_sweep_shuts_its_device_down() {
         next.stderr()
     );
     fs::remove_file(sandbox.path("tools/slow")).expect("remove the slow marker");
-    assert!(sweep.wait().expect("wait for maitred clean").success());
+    assert!(sweep.0.wait().expect("wait for maitred clean").success());
     assert_eq!(
         next.wait(SLOW).and_then(|status| status.code()),
         Some(0),
@@ -1993,6 +2001,43 @@ fn a_seat_waits_while_a_sweep_shuts_its_device_down() {
         .filter(|call| *call == booted || *call == shutdown)
         .collect();
     assert_eq!(calls, [&*booted, &shutdown, &booted, &shutdown]);
+}
+
+#[test]
+fn clean_previews_the_devices_a_sweep_would_shut_down() {
+    let sandbox = simulators("sim-preview");
+    borrow(&sandbox);
+    let calls = sandbox.read("tools/calls");
+    let preview = |expected: &str| {
+        let out = sandbox.cleaner(false).output().expect("run maitred clean");
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).expect("clean output is not UTF-8");
+        assert!(stdout.contains(expected), "{expected} missing:\n{stdout}");
+        stdout
+    };
+    assert!(!preview("끌 기기 없음").contains(SIM));
+    sandbox.set("idle = 0s");
+    assert!(preview("끌 기기 1개").contains(SIM));
+    assert_eq!(sandbox.read("tools/calls"), calls);
+    assert_eq!(sandbox.lines("tools/booted"), [SIM]);
+}
+
+#[test]
+fn a_broken_config_fails_only_the_device_part_of_clean() {
+    let sandbox = simulators("sim-broken-config");
+    borrow(&sandbox);
+    sandbox.set("idle = soon");
+    let out = sandbox.cleaner(true).output().expect("run maitred clean");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("지울 대상 없음"), "{stdout}");
+    assert!(stderr.contains("`soon`"), "{stderr}");
+    assert!(
+        sandbox.shutdowns().is_empty(),
+        "{}",
+        sandbox.read("tools/calls")
+    );
 }
 
 #[test]

@@ -1,13 +1,20 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::iter;
-use std::path::PathBuf;
-use std::process::{self, Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use super::state::StateDir;
 use crate::json::Json;
+use crate::memory;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
@@ -387,12 +394,11 @@ fn avd(line: &str) -> Option<&str> {
 
 fn run(name: &str, candidates: &[PathBuf], args: &[&OsStr]) -> Result<Vec<u8>, String> {
     for program in candidates {
-        let out = match Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-        {
-            Ok(out) => out,
+        let out = match output(program, args) {
+            Ok(Some(out)) => out,
+            Ok(None) => {
+                return Err(format!("{name} {}초 안에 끝나지 않음", TIMEOUT.as_secs()));
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => return Err(format!("{name}: {err}")),
         };
@@ -412,4 +418,24 @@ fn run(name: &str, candidates: &[PathBuf], args: &[&OsStr]) -> Result<Vec<u8>, S
         );
     }
     Err(format!("{name} 없음"))
+}
+
+fn output(program: &Path, args: &[&OsStr]) -> io::Result<Option<Output>> {
+    let child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let group = child.id();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(child.wait_with_output()));
+    match receiver.recv_timeout(TIMEOUT) {
+        Ok(out) => out.map(Some),
+        Err(_) => {
+            memory::kill_group(group);
+            Ok(None)
+        }
+    }
 }

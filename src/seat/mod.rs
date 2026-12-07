@@ -20,6 +20,7 @@ use crate::git;
 use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
 use crate::size;
 use borrow::End;
+pub use borrow::devices;
 use config::Config;
 use costs::Costs;
 use device::Tools;
@@ -103,6 +104,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     reserve(&mut seat, &locked.costs()?, &machine, defaults);
     locked.write_seat(&seat)?;
     drop(locked);
+    sweep(&dir, config.idle, &tools, seat.id);
 
     let joined = Instant::now();
     let mut announced = false;
@@ -122,6 +124,9 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
             Some(pressure) => pressure,
             None => system_memory()?.pressure,
         };
+        let due = borrow::due(&records, config.idle, unix_now())
+            .next()
+            .is_some();
         match admit(&seat, &records, pressure, budget) {
             Ok(()) => {
                 seat.state = State::Seated;
@@ -135,6 +140,9 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
             Err(_) => {}
         }
         drop(locked);
+        if due {
+            sweep(&dir, config.idle, &tools, seat.id);
+        }
         thread::sleep(POLL);
     }
     if announced {
@@ -162,6 +170,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     {
         say(&err);
     }
+    sweep(&dir, config.idle, &tools, seat.id);
     match run {
         Ok(run) => Ok(exit::status(run.status)),
         Err(RunError::Spawn(err)) => Ok(exit::spawn_failed(SEAT, program, &err)),
@@ -171,6 +180,13 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
 
 fn say(line: &str) {
     eprintln!("{SEAT} {line}");
+}
+
+fn sweep(dir: &StateDir, idle: u64, tools: &Tools, me: ProcessId) {
+    match borrow::sweep(dir, idle, tools, me, say) {
+        Ok(failures) => failures.iter().for_each(|line| say(line)),
+        Err(err) => say(&err),
+    }
 }
 
 fn leave(
@@ -303,6 +319,7 @@ fn ago(seconds: u64) -> String {
 enum Wait {
     Ahead(usize),
     Device { id: String, task: String, pid: u32 },
+    Closing { id: String, pid: u32 },
     Pressure(Pressure),
     Budget { used: u64, need: u64, budget: u64 },
 }
@@ -315,20 +332,16 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
         .filter(|other| {
             other
                 .device()
-                .is_none_or(|device| holder_of(records, &device.id).is_none())
+                .is_none_or(|device| blocker(records, &device.id).is_none())
         })
         .count();
     if ahead > 0 {
         return Err(Wait::Ahead(ahead));
     }
     if let Some(device) = me.device()
-        && let Some(holder) = holder_of(records, &device.id)
+        && let Some(wait) = blocker(records, &device.id)
     {
-        return Err(Wait::Device {
-            id: device.id.clone(),
-            task: holder.kind.task.clone(),
-            pid: holder.id.pid,
-        });
+        return Err(wait);
     }
     if pressure != Pressure::Normal {
         return Err(Wait::Pressure(pressure));
@@ -348,6 +361,25 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
             budget,
         })
     }
+}
+
+fn blocker(records: &Records, id: &str) -> Option<Wait> {
+    if let Some(holder) = holder_of(records, id) {
+        return Some(Wait::Device {
+            id: id.to_owned(),
+            task: holder.kind.task.clone(),
+            pid: holder.id.pid,
+        });
+    }
+    let closer = records
+        .borrowed
+        .iter()
+        .find(|record| record.device.id == id)?
+        .closer?;
+    Some(Wait::Closing {
+        id: id.to_owned(),
+        pid: closer.pid,
+    })
 }
 
 fn holder_of<'a>(records: &'a Records, id: &str) -> Option<&'a Seat> {
@@ -412,7 +444,7 @@ impl Wait {
     fn label(&self) -> &'static str {
         match self {
             Wait::Ahead(_) => "ahead",
-            Wait::Device { .. } => "device",
+            Wait::Device { .. } | Wait::Closing { .. } => "device",
             Wait::Pressure(_) => "pressure",
             Wait::Budget { .. } => "budget",
         }
@@ -424,6 +456,7 @@ impl fmt::Display for Wait {
         match self {
             Wait::Ahead(count) => write!(f, "앞에 {count}개"),
             Wait::Device { id, task, pid } => write!(f, "기기 {id} 사용 중 ({task}, pid {pid})"),
+            Wait::Closing { id, pid } => write!(f, "기기 {id} 끄는 중 (pid {pid})"),
             Wait::Pressure(pressure) => write!(f, "메모리 압력 {}", pressure.as_str()),
             Wait::Budget { used, need, budget } => write!(
                 f,

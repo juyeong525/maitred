@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
+use super::borrow::is_due;
 use super::config::Config;
 use super::costs::Peak;
-use super::state::{Kind, Reason, Records, Scan, Seat, Stale, State, StateDir};
+use super::state::{Borrowed, Kind, Reason, Records, Scan, Seat, Stale, State, StateDir};
 use super::{
     Wait, admit, ago, cost, elapsed, forced_pressure, machine, project, seated, system_memory,
     unix_now, used,
@@ -351,6 +352,29 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
         ("since", seat.since.into()),
         ("age", now.saturating_sub(seat.since).into()),
     ]
+}
+
+pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> String {
+    let age = now.saturating_sub(record.since);
+    let plan = match record.closer {
+        Some(closer) => format!("끄는 중 (pid {})", closer.pid),
+        None if is_due(records, record, idle, now) => {
+            format!("유휴 {}, 다음 seat나 clean --delete가 끔", elapsed(age))
+        }
+        None => format!(
+            "유휴 {}, {} 뒤 끔",
+            elapsed(age),
+            elapsed(idle.saturating_sub(age))
+        ),
+    };
+    format!(
+        "{}  {}  {}  {}  {}  {plan}",
+        record.device.form.label(),
+        record.device.id,
+        size::human(record.memory),
+        record.kind.task,
+        short(&record.kind.project)
+    )
 }
 
 fn device(seat: &Seat) -> String {

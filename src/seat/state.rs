@@ -61,6 +61,7 @@ pub struct Borrowed {
     pub memory: u64,
     pub since: u64,
     pub owner: Option<ProcessId>,
+    pub closer: Option<ProcessId>,
 }
 
 pub struct Records {
@@ -194,6 +195,7 @@ impl Borrowed {
             memory: fields.number("memory")?,
             since: fields.number("since")?,
             owner: fields.optional_id("owner_pid", "owner_start")?,
+            closer: fields.optional_id("closer_pid", "closer_start")?,
         })
     }
 
@@ -209,6 +211,10 @@ impl Borrowed {
         if let Some(owner) = self.owner {
             pairs.push(("owner_pid", owner.pid.to_string()));
             pairs.push(("owner_start", owner.start.to_string()));
+        }
+        if let Some(closer) = self.closer {
+            pairs.push(("closer_pid", closer.pid.to_string()));
+            pairs.push(("closer_start", closer.start.to_string()));
         }
         render(&pairs)
     }
@@ -451,7 +457,10 @@ fn scan(dir: &StateDir) -> Result<Scan, String> {
     let mut borrowed = Vec::new();
     for path in entries(&dir.root, "borrowed")? {
         match read(&dir.root.join(&path), Borrowed::parse) {
-            Some(record) => borrowed.push(record),
+            Some(record) => borrowed.push(Borrowed {
+                closer: record.closer.filter(|closer| closer.alive()),
+                ..record
+            }),
             None => mark(path, Reason::Unreadable),
         }
     }
