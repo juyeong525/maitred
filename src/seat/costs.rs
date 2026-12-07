@@ -65,6 +65,11 @@ impl Costs {
         true
     }
 
+    pub fn forget(&mut self, device: &str, project: &str) -> Option<Block> {
+        let index = self.position(device, project)?;
+        Some(self.blocks.remove(index))
+    }
+
     fn position(&self, device: &str, project: &str) -> Option<usize> {
         self.blocks
             .iter()

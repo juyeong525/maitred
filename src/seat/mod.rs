@@ -20,6 +20,7 @@ use state::{Bundle, Daemon, Kind, Locked, Records, Seat, State, StateDir};
 
 const SEAT: &str = "maitred seat:";
 const QUEUE: &str = "maitred queue:";
+const CLEAN: &str = "maitred clean:";
 const POLL: Duration = Duration::from_millis(200);
 const INTERVAL: Duration = Duration::from_millis(100);
 
@@ -33,6 +34,13 @@ pub fn seat(task: String, cmd: Vec<String>) -> ExitCode {
 pub fn queue() -> ExitCode {
     list().unwrap_or_else(|err| {
         eprintln!("{QUEUE} {err}");
+        ExitCode::FAILURE
+    })
+}
+
+pub fn costs(delete: bool) -> ExitCode {
+    recorded_costs(delete).unwrap_or_else(|err| {
+        eprintln!("{CLEAN} {err}");
         ExitCode::FAILURE
     })
 }
@@ -199,6 +207,48 @@ fn project() -> Result<String, String> {
         .unwrap_or(path)
         .display()
         .to_string())
+}
+
+fn recorded_costs(delete: bool) -> Result<ExitCode, String> {
+    let dir = StateDir::locate(CLEAN)?;
+    let device = device(system_memory()?.total)?;
+    let project = project()?;
+    let locked = dir.lock()?;
+    let mut costs = locked.costs()?;
+    let Some(block) = costs.forget(&device, &project) else {
+        println!("기록된 비용 없음");
+        return Ok(ExitCode::SUCCESS);
+    };
+    if delete {
+        locked.save_costs(&costs)?;
+    }
+    drop(locked);
+    println!("기록된 비용 {}개 ({project})", block.peaks.len());
+    let now = unix_now();
+    for (task, peak) in &block.peaks {
+        println!(
+            "  {:>7}  {task}  {}",
+            size::human(peak.bytes),
+            ago(now.saturating_sub(peak.at))
+        );
+    }
+    if delete {
+        println!(
+            "{}개를 지웠습니다. 다음 seat부터 기본값을 씁니다",
+            block.peaks.len()
+        );
+    } else {
+        println!("지우고 기본값으로 되돌리려면 --delete");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn ago(seconds: u64) -> String {
+    match seconds {
+        ..3600 => format!("{}분 전", seconds / 60),
+        3600..86400 => format!("{}시간 전", seconds / 3600),
+        _ => format!("{}일 전", seconds / 86400),
+    }
 }
 
 enum Wait {

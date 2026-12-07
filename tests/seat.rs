@@ -283,6 +283,24 @@ impl Sandbox {
         );
     }
 
+    fn clean_costs(&self, dir: &Path, delete: bool) -> String {
+        let mut command = Command::new(BIN);
+        command
+            .args(["clean", "--costs"])
+            .current_dir(dir)
+            .env("MAITRED_STATE_DIR", &self.dir);
+        if delete {
+            command.arg("--delete");
+        }
+        let out = command.output().expect("failed to run maitred clean");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("clean output is not UTF-8")
+    }
+
     fn queue(&self) -> String {
         let out = Command::new(BIN)
             .arg("queue")
@@ -808,5 +826,38 @@ fn a_waiter_takes_up_a_peak_recorded_while_it_waits() {
         eventually(|| sizes(&sandbox.queue()) == [("job", expected.as_str())]),
         "{}",
         sandbox.queue()
+    );
+}
+
+#[test]
+fn clean_costs_shows_this_projects_peaks_and_delete_restores_the_default() {
+    let sandbox = Sandbox::sized("clean-costs", GIB, &[("job", 32 * MIB)]);
+    let (p, q) = (sandbox.path("p"), sandbox.path("q"));
+    for project in [&p, &q] {
+        fs::create_dir_all(project).expect("project dir");
+        sandbox.run("job", project, &format!("{DD} | /bin/sleep 0.5"));
+    }
+    let peak = number(
+        &sandbox.block(&canonical(&p)).expect("no block for p"),
+        "peak.job",
+    );
+
+    let preview = sandbox.clean_costs(&p, false);
+    assert!(
+        preview.lines().any(|line| line
+            .split_whitespace()
+            .take(2)
+            .eq([mib(peak).as_str(), "job"])),
+        "{preview}"
+    );
+    assert_eq!(sandbox.queued_cost("job", &p), mib(peak));
+
+    sandbox.clean_costs(&p, true);
+    assert_eq!(sandbox.queued_cost("job", &p), "32.0M");
+    assert_eq!(sandbox.clean_costs(&p, false), "기록된 비용 없음\n");
+    assert!(
+        sandbox.block(&canonical(&q)).is_some(),
+        "{}",
+        sandbox.read("costs")
     );
 }
