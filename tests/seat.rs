@@ -1,3 +1,7 @@
+#[path = "../src/json.rs"]
+#[allow(dead_code)]
+mod json;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
@@ -6,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use json::Json;
 
 const BIN: &str = env!("CARGO_BIN_EXE_maitred");
 const MIB: u64 = 1 << 20;
@@ -81,6 +87,10 @@ fn mib(bytes: u64) -> String {
     format!("{:.1}M", bytes as f64 / MIB as f64)
 }
 
+fn gib(bytes: u64) -> String {
+    format!("{:.1}G", bytes as f64 / GIB as f64)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -126,6 +136,91 @@ fn sizes(queue: &str) -> Vec<(&str, &str)> {
 
 fn waiting(queue: &str) -> Vec<&str> {
     sizes(queue).into_iter().map(|(task, _)| task).collect()
+}
+
+fn field<'a>(json: &'a Json, key: &str) -> &'a Json {
+    json.get(key)
+        .unwrap_or_else(|| panic!("`{key}` missing from {json}"))
+}
+
+fn uint(json: &Json, key: &str) -> u64 {
+    match field(json, key) {
+        Json::Scalar(token) => token.parse().ok(),
+        _ => None,
+    }
+    .unwrap_or_else(|| panic!("`{key}` is not a whole number in {json}"))
+}
+
+fn string<'a>(json: &'a Json, key: &str) -> &'a str {
+    field(json, key)
+        .as_str()
+        .unwrap_or_else(|| panic!("`{key}` is not a string in {json}"))
+}
+
+fn list<'a>(json: &'a Json, key: &str) -> &'a [Json] {
+    field(json, key)
+        .as_array()
+        .unwrap_or_else(|| panic!("`{key}` is not an array in {json}"))
+}
+
+fn type_of(json: &Json) -> &'static str {
+    match json {
+        Json::Scalar(token) if token == "null" => "null",
+        Json::Scalar(token) if token.parse::<u64>().is_ok() => "number",
+        Json::Scalar(_) => "other",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }
+}
+
+fn shaped(json: &Json, fields: &[(&str, &str)]) {
+    for (key, types) in fields {
+        let actual = type_of(field(json, key));
+        assert!(
+            types.split('|').any(|wanted| wanted == actual),
+            "`{key}` is {actual}, not {types}: {json}"
+        );
+    }
+}
+
+const SEAT_FIELDS: [(&str, &str); 9] = [
+    ("task", "string"),
+    ("project", "string"),
+    ("dir", "string"),
+    ("cmd", "string"),
+    ("device", "string|null"),
+    ("memory", "number"),
+    ("pid", "number"),
+    ("since", "number"),
+    ("age", "number"),
+];
+
+fn reason(seat: &Seat) -> Option<String> {
+    let stderr = seat.stderr();
+    let (_, rest) = stderr.split_once("대기 — ")?;
+    rest.lines().next().map(str::to_owned)
+}
+
+fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>, SystemTime)> {
+    let mut entries = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("read the state dir") {
+            let path = entry.expect("state dir entry").path();
+            let meta = fs::symlink_metadata(&path).expect("state file metadata");
+            let modified = meta.modified().expect("state file mtime");
+            if meta.is_dir() {
+                dirs.push(path.clone());
+                entries.push((path, Vec::new(), modified));
+            } else {
+                let bytes = fs::read(&path).expect("read a state file");
+                entries.push((path, bytes, modified));
+            }
+        }
+    }
+    entries.sort();
+    entries
 }
 
 fn phone(udid: &str, identifier: &str, reality: &str, state: &str, name: &str) -> String {
@@ -417,6 +512,46 @@ impl Sandbox {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).expect("clean output is not UTF-8")
+    }
+
+    fn status_in(&self, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new(BIN)
+            .arg("status")
+            .args(args)
+            .current_dir(dir)
+            .env("MAITRED_STATE_DIR", &self.dir)
+            .env("MAITRED_PRESSURE", "normal")
+            .output()
+            .expect("failed to run maitred status");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("status output is not UTF-8")
+    }
+
+    fn status(&self) -> String {
+        self.status_in(&self.dir, &[])
+    }
+
+    fn report(&self) -> Json {
+        let text = self.status_in(&self.dir, &["--json"]);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        Json::parse(&text).unwrap_or_else(|| panic!("status --json is not JSON: {text}"))
+    }
+
+    fn pause(&self, seat: &Seat) {
+        let paused = eventually(|| {
+            kill("-STOP", &seat.pid());
+            thread::sleep(TICK);
+            let free = File::open(self.path("lock")).is_ok_and(|lock| lock.try_lock().is_ok());
+            if !free {
+                kill("-CONT", &seat.pid());
+            }
+            free
+        });
+        assert!(paused, "seat {} kept the lock", seat.name);
     }
 
     fn queue(&self) -> String {
@@ -1406,4 +1541,340 @@ fn a_nested_seat_takes_only_the_device_its_outer_seat_holds() {
         "{}",
         outer.stderr()
     );
+}
+
+struct Busy {
+    _seats: Vec<Seat>,
+    sandbox: Sandbox,
+    gone: String,
+}
+
+fn busy(name: &str) -> Busy {
+    let sandbox = Sandbox::sized(
+        name,
+        200 * MIB,
+        &[
+            ("holder", 100 * MIB),
+            ("job", 40 * MIB),
+            ("gone", 10 * MIB),
+            ("big", 64 * MIB),
+        ],
+    );
+    sandbox.connected();
+    let mut leftover = sandbox.seat(
+        "leftover",
+        "job",
+        &format!("({DD} | /bin/sleep 60) >/dev/null 2>&1 & /bin/sleep 0.5"),
+    );
+    assert_eq!(leftover.exit_code(), Some(0), "{}", leftover.stderr());
+    let holder = sandbox.seat_on("holder", SERIAL, "holder", &held("holder"));
+    let mut gone = sandbox.seat("gone", "gone", &held("gone"));
+    assert!(eventually(|| sandbox.started().len() == 2));
+    assert!(eventually(
+        || holder.group_recorded() && gone.group_recorded()
+    ));
+    let big = sandbox.seat("big", "big", "echo start big >> trace");
+    assert!(eventually(|| reason(&big).is_some()), "{}", big.stderr());
+    sandbox.pause(&big);
+
+    gone.kill();
+    gone.kill_group();
+    assert!(eventually(|| !gone.group_alive()));
+    assert!(!gone.record().is_empty(), "the killed seat left no record");
+    fs::write(sandbox.path("seats/999999999"), "garbage\n").expect("write a broken seat");
+    fs::write(sandbox.path("daemons/999999998"), "garbage\n").expect("write a broken daemon");
+    Busy {
+        gone: gone.pid(),
+        _seats: vec![leftover, holder, gone, big],
+        sandbox,
+    }
+}
+
+#[test]
+fn status_with_nothing_seated_shows_the_whole_budget_free_and_creates_nothing() {
+    let sandbox = Sandbox::bare("status-empty");
+    let usual_apps = memsize() - 3 * GIB;
+    fs::write(
+        sandbox.path("config"),
+        format!("usual_apps = {usual_apps}\nheadroom = 2G\ncost.job = 1G\n"),
+    )
+    .expect("write config");
+
+    let status = sandbox.status();
+    let lines: Vec<&str> = status.lines().collect();
+    assert_eq!(
+        lines[..2],
+        [
+            format!(
+                "예산 1.0G = 메모리 {} - 평소 앱 {} - 여유 2.0G",
+                gib(memsize()),
+                gib(usual_apps)
+            ),
+            "사용 0B, 남음 1.0G, 압력 normal".to_owned(),
+        ],
+        "{status}"
+    );
+    assert!(lines.contains(&"앉은 작업 없음"), "{status}");
+    assert!(lines.contains(&"대기 없음"), "{status}");
+
+    let report = sandbox.report();
+    assert_eq!(uint(&report, "total"), memsize(), "{report}");
+    assert_eq!(uint(&report, "usual_apps"), usual_apps, "{report}");
+    assert_eq!(uint(&report, "headroom"), 2 * GIB, "{report}");
+    assert_eq!(uint(&report, "budget"), GIB, "{report}");
+    assert_eq!(uint(&report, "used"), 0, "{report}");
+    assert_eq!(uint(&report, "free"), GIB, "{report}");
+    for key in ["seated", "waiting", "daemons", "devices", "stale"] {
+        assert!(list(&report, key).is_empty(), "{report}");
+    }
+
+    assert_eq!(sandbox.queue(), "대기 없음\n");
+    let files: Vec<_> = fs::read_dir(&sandbox.dir)
+        .expect("read the state dir")
+        .map(|entry| entry.expect("state dir entry").file_name())
+        .collect();
+    assert_eq!(files, ["config"]);
+}
+
+#[test]
+fn status_shows_the_numbers_admission_uses() {
+    let sandbox = Sandbox::sized(
+        "status-admit",
+        200 * MIB,
+        &[("holder", 100 * MIB), ("job", 40 * MIB), ("big", 64 * MIB)],
+    );
+    sandbox.connected();
+    let mut leftover = sandbox.seat(
+        "leftover",
+        "job",
+        &format!("({DD} | /bin/sleep 60) >/dev/null 2>&1 & /bin/sleep 0.5"),
+    );
+    assert_eq!(leftover.exit_code(), Some(0), "{}", leftover.stderr());
+    let mut holder = sandbox.seat_on("holder", SERIAL, "holder", &held("holder"));
+    assert!(eventually(|| sandbox.started() == ["holder"]));
+    let mut big = sandbox.seat("big", "big", "echo start big >> trace");
+    assert!(eventually(|| reason(&big).is_some()), "{}", big.stderr());
+    let wait = reason(&big).unwrap_or_default();
+    assert!(wait.starts_with("예산 부족"), "{wait}");
+
+    let mut report = sandbox.report();
+    let same = eventually(|| {
+        report = sandbox.report();
+        list(&report, "waiting")
+            .first()
+            .is_some_and(|waiter| waiter.get("reason").and_then(Json::as_str) == Some(&wait))
+    });
+    assert!(same, "{wait}\n{report}");
+    let waiter = &list(&report, "waiting")[0];
+    assert_eq!(string(waiter, "task"), "big");
+    assert_eq!(string(waiter, "blocked_by"), "budget");
+    assert_eq!(uint(waiter, "position"), 1);
+
+    let seated = list(&report, "seated");
+    assert_eq!(seated.len(), 1, "{report}");
+    assert_eq!(string(&seated[0], "task"), "holder");
+    assert_eq!(string(&seated[0], "device"), SERIAL);
+    assert_eq!(uint(&seated[0], "pid").to_string(), holder.pid());
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert_eq!(string(&devices[0], "type"), "physical");
+    assert_eq!(string(&devices[0], "id"), SERIAL);
+    assert_eq!(string(&devices[0], "task"), "holder");
+    assert_eq!(uint(&devices[0], "pid").to_string(), holder.pid());
+
+    let daemons = list(&report, "daemons");
+    assert!(!daemons.is_empty(), "{report}");
+    assert!(daemons.iter().all(|daemon| string(daemon, "task") == "job"));
+    let footprint: u64 = daemons.iter().map(|daemon| uint(daemon, "footprint")).sum();
+    let used = uint(&report, "used");
+    assert_eq!(used, uint(&seated[0], "memory") + footprint, "{report}");
+    assert_eq!(uint(&report, "budget"), 200 * MIB, "{report}");
+    assert_eq!(uint(&report, "free"), 200 * MIB - used, "{report}");
+    assert!(
+        wait.starts_with(&format!("예산 부족 (사용 중 {} + ", mib(used))),
+        "{wait}\n{report}"
+    );
+    assert!(wait.ends_with("> 예산 200.0M)"), "{wait}");
+
+    assert!(
+        eventually(|| sandbox
+            .status()
+            .lines()
+            .any(|line| line.starts_with("  1  big  64.0M  ") && line.ends_with(&wait))),
+        "{wait}\n{}",
+        sandbox.status()
+    );
+
+    sandbox.release("holder");
+    for seat in [&mut holder, &mut big] {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+}
+
+#[test]
+fn status_json_has_every_documented_field() {
+    let busy = busy("status-json");
+    let report = busy.sandbox.report();
+    shaped(
+        &report,
+        &[
+            ("total", "number"),
+            ("usual_apps", "number"),
+            ("headroom", "number"),
+            ("budget", "number"),
+            ("used", "number"),
+            ("free", "number"),
+            ("pressure", "string"),
+            ("seated", "array"),
+            ("waiting", "array"),
+            ("daemons", "array"),
+            ("devices", "array"),
+            ("costs", "object"),
+            ("stale", "array"),
+        ],
+    );
+    assert_eq!(string(&report, "pressure"), "normal");
+
+    let seated = list(&report, "seated");
+    assert!(!seated.is_empty(), "{report}");
+    for seat in seated {
+        shaped(seat, &SEAT_FIELDS);
+    }
+    let waiting = list(&report, "waiting");
+    assert!(!waiting.is_empty(), "{report}");
+    for waiter in waiting {
+        shaped(waiter, &SEAT_FIELDS);
+        shaped(
+            waiter,
+            &[
+                ("position", "number"),
+                ("blocked_by", "string|null"),
+                ("reason", "string|null"),
+            ],
+        );
+    }
+    assert_eq!(string(&waiting[0], "blocked_by"), "budget");
+
+    let daemons = list(&report, "daemons");
+    assert!(!daemons.is_empty(), "{report}");
+    for daemon in daemons {
+        shaped(
+            daemon,
+            &[
+                ("pid", "number"),
+                ("name", "string"),
+                ("project", "string"),
+                ("task", "string"),
+                ("footprint", "number"),
+            ],
+        );
+    }
+    let devices = list(&report, "devices");
+    assert!(!devices.is_empty(), "{report}");
+    for device in devices {
+        shaped(
+            device,
+            &[
+                ("type", "string"),
+                ("id", "string"),
+                ("task", "string"),
+                ("pid", "number"),
+            ],
+        );
+    }
+
+    let costs = field(&report, "costs");
+    shaped(
+        costs,
+        &[
+            ("machine", "string"),
+            ("project", "string"),
+            ("tasks", "array"),
+        ],
+    );
+    assert_eq!(string(costs, "machine"), machine());
+    assert_eq!(string(costs, "project"), canonical(&busy.sandbox.dir));
+    let tasks = list(costs, "tasks");
+    for row in tasks {
+        shaped(
+            row,
+            &[
+                ("task", "string"),
+                ("cost", "number|null"),
+                ("default", "number|null"),
+                ("peak", "number|null"),
+                ("peak_at", "number|null"),
+                ("peak_age", "number|null"),
+            ],
+        );
+    }
+    let row = |task: &str| {
+        tasks
+            .iter()
+            .find(|row| string(row, "task") == task)
+            .unwrap_or_else(|| panic!("no `{task}` cost row in {report}"))
+    };
+    let job = row("job");
+    assert_eq!(uint(job, "default"), 40 * MIB);
+    assert_eq!(uint(job, "cost"), uint(job, "peak").max(40 * MIB));
+    assert!(uint(job, "peak_at") <= unix_now(), "{report}");
+    assert_eq!(type_of(field(row("holder"), "peak")), "null", "{report}");
+
+    let stale: Vec<(&str, &str)> = list(&report, "stale")
+        .iter()
+        .map(|item| {
+            shaped(item, &[("path", "string"), ("reason", "string")]);
+            (string(item, "path"), string(item, "reason"))
+        })
+        .collect();
+    let gone = format!("seats/{}", busy.gone);
+    for expected in [
+        (gone.as_str(), "dead"),
+        ("seats/999999999", "unreadable"),
+        ("daemons/999999998", "unreadable"),
+    ] {
+        assert!(stale.contains(&expected), "{expected:?} missing: {report}");
+    }
+}
+
+#[test]
+fn status_and_queue_change_nothing_in_the_state_dir() {
+    let busy = busy("status-read-only");
+    let sandbox = &busy.sandbox;
+    let before = snapshot(&sandbox.dir);
+    let status = sandbox.status();
+    assert!(status.contains("회수할 기록 3개"), "{status}");
+    sandbox.report();
+    assert_eq!(waiting(&sandbox.queue()), ["big"]);
+    assert!(before == snapshot(&sandbox.dir), "the state dir changed");
+}
+
+#[test]
+fn status_marks_a_dead_seat_and_the_next_seat_reclaims_it() {
+    let sandbox = Sandbox::new("status-dead", 1, &[("a", 1), ("b", 1)]);
+    let mut a = sandbox.seat("a", "a", &held("a"));
+    assert!(eventually(|| sandbox.started() == ["a"]));
+    assert!(eventually(|| a.group_recorded()));
+    a.kill();
+    a.kill_group();
+    assert!(eventually(|| !a.group_alive()));
+
+    let report = sandbox.report();
+    let stale = list(&report, "stale");
+    assert_eq!(stale.len(), 1, "{report}");
+    assert_eq!(string(&stale[0], "path"), format!("seats/{}", a.pid()));
+    assert_eq!(string(&stale[0], "reason"), "dead");
+    assert_eq!(uint(&report, "used"), 0, "{report}");
+    assert!(list(&report, "seated").is_empty(), "{report}");
+    let status = sandbox.status();
+    assert!(
+        status.contains(&format!("  seats/{}  죽음", a.pid())),
+        "{status}"
+    );
+    assert!(!a.record().is_empty(), "status removed the dead record");
+
+    let mut b = sandbox.seat("b", "b", "echo start b >> trace");
+    assert_eq!(b.exit_code(), Some(0), "{}", b.stderr());
+    assert_eq!(sandbox.started(), ["a", "b"]);
+    assert!(a.record().is_empty(), "the next seat kept the dead record");
 }
