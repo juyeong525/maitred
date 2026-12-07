@@ -62,6 +62,7 @@ pub struct Borrowed {
     pub since: u64,
     pub owner: Option<ProcessId>,
     pub closer: Option<ProcessId>,
+    pub tries: u32,
 }
 
 pub struct Records {
@@ -196,6 +197,7 @@ impl Borrowed {
             since: fields.number("since")?,
             owner: fields.optional_id("owner_pid", "owner_start")?,
             closer: fields.optional_id("closer_pid", "closer_start")?,
+            tries: fields.optional("tries")?.unwrap_or(0),
         })
     }
 
@@ -215,6 +217,9 @@ impl Borrowed {
         if let Some(closer) = self.closer {
             pairs.push(("closer_pid", closer.pid.to_string()));
             pairs.push(("closer_start", closer.start.to_string()));
+        }
+        if self.tries > 0 {
+            pairs.push(("tries", self.tries.to_string()));
         }
         render(&pairs)
     }

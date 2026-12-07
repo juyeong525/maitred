@@ -7,9 +7,12 @@ use super::status::parked;
 use super::{CLEAN, elapsed, holder_of, unix_now};
 use crate::memory::ProcessId;
 
+pub const TRIES: u32 = 3;
+
 pub enum End {
     Gone,
     Idle,
+    Failed,
     Theirs,
 }
 
@@ -31,6 +34,7 @@ pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) -> bool 
                 since: unix_now(),
                 owner: Some(seat.id),
                 closer: None,
+                tries: 0,
             };
             match dir
                 .lock()
@@ -61,7 +65,7 @@ pub fn end(seat: &Seat, claimed: bool, tools: &Tools, say: fn(&str)) -> End {
             let why = format!("{} 끝남", seat.kind.task);
             close(&held.device, keep, &why, tools, say).unwrap_or_else(|err| {
                 say(&err);
-                End::Idle
+                End::Failed
             })
         }
         _ => End::Theirs,
@@ -75,13 +79,14 @@ pub fn release(locked: &Locked, seat: &Seat, end: End) -> Result<(), String> {
     let now = unix_now();
     match end {
         End::Gone => locked.remove_borrowed(&held.device),
-        End::Idle => locked.write_borrowed(&Borrowed {
+        End::Idle | End::Failed => locked.write_borrowed(&Borrowed {
             device: held.device.clone(),
             kind: seat.kind.clone(),
             memory: held.memory,
             since: now,
             owner: None,
             closer: None,
+            tries: u32::from(matches!(end, End::Failed)),
         }),
         End::Theirs => {
             let records = locked.load()?;
@@ -123,12 +128,11 @@ pub fn sweep(
     me: ProcessId,
     say: fn(&str),
 ) -> Result<Vec<String>, String> {
-    let marked = mark(dir, idle, me)?;
+    let (marked, mut failures) = mark(dir, idle, me)?;
     if marked.is_empty() {
-        return Ok(Vec::new());
+        return Ok(failures);
     }
     let now = unix_now();
-    let mut failures = Vec::new();
     let ends: Vec<(Borrowed, End)> = marked
         .into_iter()
         .map(|record| {
@@ -144,7 +148,7 @@ pub fn sweep(
             };
             let end = close(&record.device, keep, &why, tools, say).unwrap_or_else(|err| {
                 failures.push(err);
-                End::Idle
+                End::Failed
             });
             (record, end)
         })
@@ -164,6 +168,13 @@ pub fn sweep(
         match end {
             End::Gone => locked.remove_borrowed(&record.device)?,
             End::Idle | End::Theirs => locked.write_borrowed(&Borrowed {
+                since: now,
+                owner: None,
+                closer: None,
+                tries: 0,
+                ..record
+            })?,
+            End::Failed => locked.write_borrowed(&Borrowed {
                 since: now,
                 owner: None,
                 closer: None,
@@ -215,19 +226,31 @@ fn borrowed(delete: bool) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-fn mark(dir: &StateDir, idle: u64, me: ProcessId) -> Result<Vec<Borrowed>, String> {
+fn mark(dir: &StateDir, idle: u64, me: ProcessId) -> Result<(Vec<Borrowed>, Vec<String>), String> {
     let locked = dir.lock()?;
     let records = locked.load()?;
-    let marked: Vec<Borrowed> = due(&records, idle, unix_now())
-        .map(|record| Borrowed {
+    let mut marked = Vec::new();
+    let mut dropped = Vec::new();
+    for record in due(&records, idle, unix_now()) {
+        let device = &record.device;
+        if record.tries >= TRIES {
+            locked.remove_borrowed(device)?;
+            dropped.push(format!(
+                "{} {}를 {TRIES}번 끄지 못해 더는 관리하지 않습니다. 직접 끄세요",
+                device.form.label(),
+                device.id
+            ));
+            continue;
+        }
+        let record = Borrowed {
             closer: Some(me),
+            tries: record.tries + 1,
             ..record.clone()
-        })
-        .collect();
-    for record in &marked {
-        locked.write_borrowed(record)?;
+        };
+        locked.write_borrowed(&record)?;
+        marked.push(record);
     }
-    Ok(marked)
+    Ok((marked, dropped))
 }
 
 fn keeps(device: &Device, task: &str) -> bool {

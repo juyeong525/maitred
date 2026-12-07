@@ -60,6 +60,10 @@ case "$1 $2" in
     exit 0 ;;
 "simctl shutdown")
     slow
+    if [ -e "$T/stuck" ]; then
+        echo "An error was encountered processing the command (code=164)" >&2
+        exit 164
+    fi
     if ! /usr/bin/grep -qx "$3" "$T/booted" 2>/dev/null; then
         echo "Unable to shutdown device in current state: Shutdown" >&2
         exit 149
@@ -1915,6 +1919,40 @@ fn two_sweeps_at_once_shut_a_simulator_down_once() {
         1,
         "{reports:?}"
     );
+}
+
+#[test]
+fn a_simulator_that_never_shuts_down_blocks_no_seat_and_is_given_up_after_three_tries() {
+    let sandbox = simulators("sim-stuck");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/stuck", &["1"]);
+    let mut user = sandbox.seat_on("user", SIM, "ios-build", "echo start user >> trace");
+    assert_eq!(user.exit_code(), Some(0), "{}", user.stderr());
+    assert_eq!(sandbox.started(), ["user"]);
+    let report = sandbox.report();
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert!(uint(&devices[0], "tries") >= 1, "{report}");
+    let status = sandbox.status();
+    assert!(status.contains("번 실패"), "{status}");
+
+    let mut warning = String::new();
+    let given_up = within(LIMIT, || {
+        let out = sandbox.cleaner(true).output().expect("run maitred clean");
+        warning = String::from_utf8_lossy(&out.stderr).into_owned();
+        warning.contains("더는 관리하지 않습니다")
+    });
+    assert!(given_up, "{warning}");
+    assert!(warning.contains(SIM), "{warning}");
+    assert_eq!(
+        sandbox.shutdowns().len(),
+        3,
+        "{}",
+        sandbox.read("tools/calls")
+    );
+    assert!(list(&sandbox.report(), "devices").is_empty());
+    assert_eq!(sandbox.lines("tools/booted"), [SIM]);
 }
 
 #[test]

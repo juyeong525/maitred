@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::borrow::is_due;
+use super::borrow::{TRIES, is_due};
 use super::config::Config;
 use super::costs::Peak;
 use super::state::{Borrowed, Kind, Reason, Records, Scan, Seat, Stale, State, StateDir};
@@ -297,6 +297,7 @@ impl Report<'_> {
                     ("memory", held.memory.into()),
                     ("managed", managed.into()),
                     ("idle", None::<u64>.into()),
+                    ("tries", 0u32.into()),
                 ]
                 .into(),
             )
@@ -310,6 +311,7 @@ impl Report<'_> {
                 ("memory", record.memory.into()),
                 ("managed", true.into()),
                 ("idle", Some(self.now.saturating_sub(record.since)).into()),
+                ("tries", record.tries.into()),
             ]
             .into()
         });
@@ -393,17 +395,25 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
 
 pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> String {
     let age = now.saturating_sub(record.since);
-    let plan = match record.closer {
+    let due = is_due(records, record, idle, now);
+    let mut plan = match record.closer {
         Some(closer) => format!("끄는 중 (pid {})", closer.pid),
-        None if is_due(records, record, idle, now) => {
-            format!("유휴 {}, 다음 seat나 clean --delete가 끔", elapsed(age))
+        None if record.owner.is_some() => {
+            "켠 seat가 사라짐, 다음 seat나 clean --delete가 정리".to_owned()
         }
+        None if due && record.tries >= TRIES => {
+            "다음 seat나 clean --delete가 관리를 멈춤".to_owned()
+        }
+        None if due => format!("유휴 {}, 다음 seat나 clean --delete가 끔", elapsed(age)),
         None => format!(
             "유휴 {}, {} 뒤 끔",
             elapsed(age),
             elapsed(idle.saturating_sub(age))
         ),
     };
+    if record.closer.is_none() && record.tries > 0 {
+        plan += &format!(" (끄기 {}번 실패)", record.tries);
+    }
     format!(
         "{}  {}  {}  {}  {}  {plan}",
         record.device.form.label(),
