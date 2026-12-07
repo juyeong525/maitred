@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::iter;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,9 +12,12 @@ use std::time::Duration;
 
 use super::state::StateDir;
 use crate::json::Json;
-use crate::memory;
+use crate::memory::{self, ProcessId};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const GATE: &str = r#"read -r _ && exec "$0" "$@""#;
+
+type Gate<'a> = &'a dyn Fn(ProcessId) -> Result<(), String>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Form {
@@ -96,7 +99,7 @@ pub fn running(device: &Device, tools: &Tools) -> Result<bool, String> {
     }
 }
 
-pub fn shutdown(device: &Device, tools: &Tools) -> Result<(), String> {
+pub fn shutdown(device: &Device, tools: &Tools, started: Gate) -> Result<(), String> {
     let id = device.id.as_str();
     match device.form {
         Form::Physical => return Ok(()),
@@ -104,12 +107,14 @@ pub fn shutdown(device: &Device, tools: &Tools) -> Result<(), String> {
             "xcrun",
             &tools.xcrun,
             &["simctl", "shutdown", id].map(OsStr::new),
+            Some(started),
         ),
         Form::Emulator => match serial(id, tools)? {
             Some(serial) => run(
                 "adb",
                 &tools.adb,
                 &["-s", serial.as_str(), "emu", "kill"].map(OsStr::new),
+                Some(started),
             ),
             None => return Ok(()),
         },
@@ -264,7 +269,7 @@ fn ios(xcrun: &[PathBuf]) -> Result<Vec<Connected>, String> {
         .map(OsStr::new)
         .to_vec();
     args.push(path.as_os_str());
-    let text = run("xcrun", xcrun, &args).map(|_| fs::read_to_string(&path).ok());
+    let text = run("xcrun", xcrun, &args, None).map(|_| fs::read_to_string(&path).ok());
     let _ = fs::remove_file(&path);
     let json = text?.as_deref().and_then(Json::parse);
     let entries = json
@@ -313,6 +318,7 @@ fn simulators(xcrun: &[PathBuf]) -> Result<Vec<Simulator>, String> {
         "xcrun",
         xcrun,
         &["simctl", "list", "devices", "--json"].map(OsStr::new),
+        None,
     )?;
     let json = String::from_utf8(out)
         .ok()
@@ -337,7 +343,7 @@ fn simulator(entry: &Json) -> Option<Simulator> {
 }
 
 fn attached(adb: &[PathBuf]) -> Result<String, String> {
-    let out = run("adb", adb, &["devices", "-l"].map(OsStr::new))?;
+    let out = run("adb", adb, &["devices", "-l"].map(OsStr::new), None)?;
     String::from_utf8(out).map_err(|_| "adb devices 출력을 읽지 못함".to_owned())
 }
 
@@ -373,6 +379,7 @@ fn avd_name(adb: &[PathBuf], serial: &str) -> Option<String> {
         "adb",
         adb,
         &["-s", serial, "emu", "avd", "name"].map(OsStr::new),
+        None,
     )
     .ok()?;
     let text = String::from_utf8(out).ok()?;
@@ -380,7 +387,7 @@ fn avd_name(adb: &[PathBuf], serial: &str) -> Option<String> {
 }
 
 fn avds(emulator: &[PathBuf]) -> Result<Vec<String>, String> {
-    let out = run("emulator", emulator, &["-list-avds"].map(OsStr::new))?;
+    let out = run("emulator", emulator, &["-list-avds"].map(OsStr::new), None)?;
     let text = String::from_utf8(out).map_err(|_| "emulator 출력을 읽지 못함")?;
     Ok(text.lines().filter_map(avd).map(str::to_owned).collect())
 }
@@ -392,9 +399,14 @@ fn avd(line: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
-fn run(name: &str, candidates: &[PathBuf], args: &[&OsStr]) -> Result<Vec<u8>, String> {
+fn run(
+    name: &str,
+    candidates: &[PathBuf],
+    args: &[&OsStr],
+    gate: Option<Gate>,
+) -> Result<Vec<u8>, String> {
     for program in candidates {
-        let out = match output(program, args) {
+        let out = match output(program, args, gate) {
             Ok(Some(out)) => out,
             Ok(None) => {
                 return Err(format!("{name} {}초 안에 끝나지 않음", TIMEOUT.as_secs()));
@@ -420,22 +432,58 @@ fn run(name: &str, candidates: &[PathBuf], args: &[&OsStr]) -> Result<Vec<u8>, S
     Err(format!("{name} 없음"))
 }
 
-fn output(program: &Path, args: &[&OsStr]) -> io::Result<Option<Output>> {
-    let child = Command::new(program)
+fn output(program: &Path, args: &[&OsStr], gate: Option<Gate>) -> io::Result<Option<Output>> {
+    let mut command = match gate {
+        None => Command::new(program),
+        Some(_) if !installed(program) => return Err(ErrorKind::NotFound.into()),
+        Some(_) => {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", GATE]).arg(program);
+            command
+        }
+    };
+    let mut child = command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if gate.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
     let group = child.id();
+    if let Some(gate) = gate {
+        let stdin = child.stdin.take();
+        let opened = ProcessId::of(group)
+            .ok_or_else(|| format!("{} 프로세스를 읽지 못함", program.display()))
+            .and_then(gate);
+        if let Err(err) = opened {
+            drop(stdin);
+            let _ = child.wait();
+            return Err(io::Error::other(err));
+        }
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(b"\n");
+        }
+    }
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || sender.send(child.wait_with_output()));
     match receiver.recv_timeout(TIMEOUT) {
         Ok(out) => out.map(Some),
         Err(_) => {
             memory::kill_group(group);
+            let _ = receiver.recv_timeout(TIMEOUT);
             Ok(None)
         }
     }
+}
+
+fn installed(program: &Path) -> bool {
+    if program.components().nth(1).is_some() {
+        return program.is_file();
+    }
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }

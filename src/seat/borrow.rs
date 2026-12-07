@@ -2,30 +2,34 @@ use std::process;
 
 use super::config::Config;
 use super::device::{self, Device, Tools};
-use super::state::{Borrowed, Locked, Records, Seat, StateDir};
+use super::state::{Borrowed, Locked, Mark, Records, Seat, StateDir};
 use super::status::parked;
 use super::{CLEAN, elapsed, holder_of, unix_now};
 use crate::memory::ProcessId;
 
 pub const TRIES: u32 = 3;
 
-pub enum End {
+enum End {
     Gone,
     Idle,
     Failed,
-    Theirs,
 }
 
-pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) -> bool {
+pub struct Marked {
+    record: Borrowed,
+    reread: bool,
+}
+
+pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) {
     let Some(held) = &seat.bundle.device else {
-        return false;
+        return;
     };
     let device = &held.device;
     if device.form.row().is_none() {
-        return false;
+        return;
     }
     match device::running(device, tools) {
-        Ok(true) => false,
+        Ok(true) => {}
         Ok(false) => {
             let borrowed = Borrowed {
                 device: device.clone(),
@@ -33,75 +37,39 @@ pub fn claim(dir: &StateDir, seat: &Seat, tools: &Tools, say: fn(&str)) -> bool 
                 memory: held.memory,
                 since: unix_now(),
                 owner: Some(seat.id),
-                closer: None,
+                mark: None,
                 tries: 0,
             };
-            match dir
+            if let Err(err) = dir
                 .lock()
                 .and_then(|locked| locked.write_borrowed(&borrowed))
             {
-                Ok(()) => true,
-                Err(err) => {
-                    say(&err);
-                    false
-                }
+                say(&err);
             }
         }
-        Err(err) => {
-            say(&format!(
-                "{} {}가 켜져 있는지 확인하지 못해 seat가 끝나도 끄지 않습니다: {err}",
-                device.form.label(),
-                device.id
-            ));
-            false
-        }
+        Err(err) => say(&format!(
+            "{} {}가 켜져 있는지 확인하지 못해 seat가 끝나도 끄지 않습니다: {err}",
+            device.form.label(),
+            device.id
+        )),
     }
 }
 
-pub fn end(seat: &Seat, claimed: bool, tools: &Tools, say: fn(&str)) -> End {
-    match &seat.bundle.device {
-        Some(held) if claimed => {
-            let keep = keeps(&held.device, &seat.kind.task);
-            let why = format!("{} 끝남", seat.kind.task);
-            close(&held.device, keep, &why, tools, say).unwrap_or_else(|err| {
-                say(&err);
-                End::Failed
-            })
-        }
-        _ => End::Theirs,
-    }
-}
-
-pub fn release(locked: &Locked, seat: &Seat, end: End) -> Result<(), String> {
-    let Some(held) = &seat.bundle.device else {
+pub fn release(locked: &Locked, seat: &Seat) -> Result<(), String> {
+    let Some(device) = seat.device() else {
         return Ok(());
     };
-    let now = unix_now();
-    match end {
-        End::Gone => locked.remove_borrowed(&held.device),
-        End::Idle | End::Failed => locked.write_borrowed(&Borrowed {
-            device: held.device.clone(),
-            kind: seat.kind.clone(),
-            memory: held.memory,
-            since: now,
-            owner: None,
-            closer: None,
-            tries: u32::from(matches!(end, End::Failed)),
+    let records = locked.load()?;
+    match records
+        .borrowed
+        .into_iter()
+        .find(|record| record.device == *device && record.owner != Some(seat.id))
+    {
+        Some(record) => locked.write_borrowed(&Borrowed {
+            since: unix_now(),
+            ..record
         }),
-        End::Theirs => {
-            let records = locked.load()?;
-            match records
-                .borrowed
-                .into_iter()
-                .find(|record| record.device == held.device)
-            {
-                Some(record) => locked.write_borrowed(&Borrowed {
-                    since: now,
-                    ..record
-                }),
-                None => Ok(()),
-            }
-        }
+        None => Ok(()),
     }
 }
 
@@ -113,12 +81,16 @@ pub fn due(records: &Records, idle: u64, now: u64) -> impl Iterator<Item = &Borr
 }
 
 pub fn is_due(records: &Records, record: &Borrowed, idle: u64, now: u64) -> bool {
-    record.closer.is_none()
-        && holder_of(records, &record.device.id).is_none()
-        && match record.owner {
-            Some(owner) => records.seats.iter().all(|seat| seat.id != owner),
-            None => now.saturating_sub(record.since) >= idle,
+    holder_of(records, &record.device.id).is_none()
+        && match (record.mark, record.owner) {
+            (Some(mark), _) => !mark.live(),
+            (None, Some(owner)) => records.seats.iter().all(|seat| seat.id != owner),
+            (None, None) => now.saturating_sub(record.since) >= idle,
         }
+}
+
+pub fn given_up(record: &Borrowed) -> bool {
+    record.tries >= TRIES
 }
 
 pub fn sweep(
@@ -128,59 +100,100 @@ pub fn sweep(
     me: ProcessId,
     say: fn(&str),
 ) -> Result<Vec<String>, String> {
-    let (marked, mut failures) = mark(dir, idle, me)?;
+    let marked = mark(&dir.lock()?, idle, me)?;
+    settle(dir, marked, tools, me, say)
+}
+
+pub fn mark(locked: &Locked, idle: u64, me: ProcessId) -> Result<Vec<Marked>, String> {
+    let records = locked.load()?;
+    let mut marked = Vec::new();
+    for record in due(&records, idle, unix_now()) {
+        let reread = given_up(record);
+        let record = Borrowed {
+            mark: Some(Mark {
+                closer: me,
+                tool: None,
+            }),
+            tries: if reread {
+                record.tries
+            } else {
+                record.tries + 1
+            },
+            ..record.clone()
+        };
+        locked.write_borrowed(&record)?;
+        marked.push(Marked { record, reread });
+    }
+    Ok(marked)
+}
+
+pub fn settle(
+    dir: &StateDir,
+    marked: Vec<Marked>,
+    tools: &Tools,
+    me: ProcessId,
+    say: fn(&str),
+) -> Result<Vec<String>, String> {
+    let mut failures = Vec::new();
     if marked.is_empty() {
         return Ok(failures);
     }
     let now = unix_now();
-    let ends: Vec<(Borrowed, End)> = marked
+    let ends: Vec<(Marked, End)> = marked
         .into_iter()
-        .map(|record| {
-            let (keep, why) = match record.owner {
-                Some(_) => (
-                    keeps(&record.device, &record.kind.task),
-                    format!("{} 끝남", record.kind.task),
-                ),
-                None => (
-                    false,
-                    format!("유휴 {}", elapsed(now.saturating_sub(record.since))),
-                ),
+        .map(|marked| {
+            let record = &marked.record;
+            let why = match record.owner {
+                Some(_) => format!("{} 끝남", record.kind.task),
+                None => format!("유휴 {}", elapsed(now.saturating_sub(record.since))),
             };
-            let end = close(&record.device, keep, &why, tools, say).unwrap_or_else(|err| {
-                failures.push(err);
-                End::Failed
-            });
-            (record, end)
+            let shut = !marked.reread
+                && (record.owner.is_none() || !keeps(&record.device, &record.kind.task));
+            let started = |tool| note(dir, &record.device, me, tool);
+            let end =
+                close(&record.device, shut, &why, tools, &started, say).unwrap_or_else(|err| {
+                    failures.push(err);
+                    End::Failed
+                });
+            (marked, end)
         })
         .collect();
 
     let locked = dir.lock()?;
     let records = locked.load()?;
     let now = unix_now();
-    for (record, end) in ends {
-        let mine = records
-            .borrowed
-            .iter()
-            .any(|current| current.device == record.device && current.closer == Some(me));
+    for (Marked { record, reread }, end) in ends {
+        let mine = records.borrowed.iter().any(|current| {
+            current.device == record.device && current.mark.is_some_and(|mark| mark.closer == me)
+        });
         if !mine {
             continue;
         }
-        match end {
-            End::Gone => locked.remove_borrowed(&record.device)?,
-            End::Idle | End::Theirs => locked.write_borrowed(&Borrowed {
-                since: now,
-                owner: None,
-                closer: None,
-                tries: 0,
-                ..record
-            })?,
-            End::Failed => locked.write_borrowed(&Borrowed {
-                since: now,
-                owner: None,
-                closer: None,
-                ..record
-            })?,
-        }
+        let tries = match end {
+            End::Gone => {
+                locked.remove_borrowed(&record.device)?;
+                continue;
+            }
+            End::Idle if !reread => 0,
+            End::Idle => record.tries,
+            End::Failed => {
+                if !reread && given_up(&record) {
+                    failures.push(format!(
+                        "{} {}를 {TRIES}번 끄지 못해 더는 관리하지 않습니다. 직접 끄세요",
+                        record.device.form.label(),
+                        record.device.id
+                    ));
+                }
+                record.tries
+            }
+        };
+        locked.write_borrowed(&Borrowed {
+            since: now,
+            owner: None,
+            mark: None,
+            tries,
+            ..record
+        })?;
     }
     Ok(failures)
 }
@@ -213,7 +226,9 @@ fn borrowed(delete: bool) -> Result<Vec<String>, String> {
         return sweep(&dir, config.idle, &tools, me, |line| println!("{line}"));
     }
     let now = unix_now();
-    let due: Vec<&Borrowed> = due(&records, config.idle, now).collect();
+    let due: Vec<&Borrowed> = due(&records, config.idle, now)
+        .filter(|record| !given_up(record))
+        .collect();
     if due.is_empty() {
         println!("끌 기기 없음");
         return Ok(Vec::new());
@@ -226,31 +241,29 @@ fn borrowed(delete: bool) -> Result<Vec<String>, String> {
     Ok(Vec::new())
 }
 
-fn mark(dir: &StateDir, idle: u64, me: ProcessId) -> Result<(Vec<Borrowed>, Vec<String>), String> {
+fn note(dir: &StateDir, device: &Device, me: ProcessId, tool: ProcessId) -> Result<(), String> {
     let locked = dir.lock()?;
-    let records = locked.load()?;
-    let mut marked = Vec::new();
-    let mut dropped = Vec::new();
-    for record in due(&records, idle, unix_now()) {
-        let device = &record.device;
-        if record.tries >= TRIES {
-            locked.remove_borrowed(device)?;
-            dropped.push(format!(
-                "{} {}를 {TRIES}번 끄지 못해 더는 관리하지 않습니다. 직접 끄세요",
+    let record = locked
+        .load()?
+        .borrowed
+        .into_iter()
+        .find(|record| {
+            record.device == *device && record.mark.is_some_and(|mark| mark.closer == me)
+        })
+        .ok_or_else(|| {
+            format!(
+                "{} {}를 끄려던 표시가 사라졌습니다",
                 device.form.label(),
                 device.id
-            ));
-            continue;
-        }
-        let record = Borrowed {
-            closer: Some(me),
-            tries: record.tries + 1,
-            ..record.clone()
-        };
-        locked.write_borrowed(&record)?;
-        marked.push(record);
-    }
-    Ok((marked, dropped))
+            )
+        })?;
+    locked.write_borrowed(&Borrowed {
+        mark: Some(Mark {
+            closer: me,
+            tool: Some(tool),
+        }),
+        ..record
+    })
 }
 
 fn keeps(device: &Device, task: &str) -> bool {
@@ -259,9 +272,10 @@ fn keeps(device: &Device, task: &str) -> bool {
 
 fn close(
     device: &Device,
-    keep: bool,
+    shut: bool,
     why: &str,
     tools: &Tools,
+    started: &dyn Fn(ProcessId) -> Result<(), String>,
     say: fn(&str),
 ) -> Result<End, String> {
     let name = format!("{} {}", device.form.label(), device.id);
@@ -269,10 +283,14 @@ fn close(
     if !device::running(device, tools).map_err(failed)? {
         return Ok(End::Gone);
     }
-    if keep {
+    if !shut {
         return Ok(End::Idle);
     }
-    device::shutdown(device, tools).map_err(failed)?;
+    if let Err(err) = device::shutdown(device, tools, started)
+        && device::running(device, tools) != Ok(false)
+    {
+        return Err(failed(err));
+    }
     say(&format!("{name}를 껐습니다 ({why})"));
     Ok(End::Gone)
 }

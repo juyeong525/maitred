@@ -19,7 +19,6 @@ use crate::exit;
 use crate::git;
 use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
 use crate::size;
-use borrow::End;
 pub use borrow::devices;
 use config::Config;
 use costs::Costs;
@@ -153,7 +152,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         );
     }
 
-    let claimed = borrow::claim(&dir, &seat, &tools, say);
+    borrow::claim(&dir, &seat, &tools, say);
     let run = memory::spawn(Command::new(program).args(rest)).and_then(|running| {
         if let Some(group) = running.group() {
             seat.group = Some(group);
@@ -163,14 +162,11 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         }
         running.wait(INTERVAL, |_| {})
     });
-    let end = borrow::end(&seat, claimed, &tools, say);
-    if let Err(err) = dir
-        .lock()
-        .and_then(|locked| leave(&locked, &seat, &machine, run.as_ref().ok(), end))
-    {
-        say(&err);
-    }
-    sweep(&dir, config.idle, &tools, seat.id);
+    let marked = dir.lock().and_then(|locked| {
+        leave(&locked, &seat, &machine, run.as_ref().ok())?;
+        borrow::mark(&locked, config.idle, seat.id)
+    });
+    report(marked.and_then(|marked| borrow::settle(&dir, marked, &tools, seat.id, say)));
     match run {
         Ok(run) => Ok(exit::status(run.status)),
         Err(RunError::Spawn(err)) => Ok(exit::spawn_failed(SEAT, program, &err)),
@@ -183,19 +179,17 @@ fn say(line: &str) {
 }
 
 fn sweep(dir: &StateDir, idle: u64, tools: &Tools, me: ProcessId) {
-    match borrow::sweep(dir, idle, tools, me, say) {
+    report(borrow::sweep(dir, idle, tools, me, say));
+}
+
+fn report(swept: Result<Vec<String>, String>) {
+    match swept {
         Ok(failures) => failures.iter().for_each(|line| say(line)),
         Err(err) => say(&err),
     }
 }
 
-fn leave(
-    locked: &Locked,
-    seat: &Seat,
-    machine: &str,
-    run: Option<&Run>,
-    end: End,
-) -> Result<(), String> {
+fn leave(locked: &Locked, seat: &Seat, machine: &str, run: Option<&Run>) -> Result<(), String> {
     if let Some(run) = run {
         for process in &run.leftover.processes {
             locked.write_daemon(&Daemon {
@@ -211,7 +205,7 @@ fn leave(
             say(&err);
         }
     }
-    borrow::release(locked, seat, end)?;
+    borrow::release(locked, seat)?;
     locked.remove_seat(seat.id.pid)
 }
 
@@ -371,14 +365,14 @@ fn blocker(records: &Records, id: &str) -> Option<Wait> {
             pid: holder.id.pid,
         });
     }
-    let closer = records
+    let mark = records
         .borrowed
         .iter()
         .find(|record| record.device.id == id)?
-        .closer?;
+        .mark?;
     Some(Wait::Closing {
         id: id.to_owned(),
-        pid: closer.pid,
+        pid: mark.closer.pid,
     })
 }
 

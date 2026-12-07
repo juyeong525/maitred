@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::borrow::{TRIES, is_due};
+use super::borrow::{given_up, is_due};
 use super::config::Config;
 use super::costs::Peak;
-use super::state::{Borrowed, Kind, Reason, Records, Scan, Seat, Stale, State, StateDir};
+use super::state::{Borrowed, Kind, Mark, Reason, Records, Scan, Seat, Stale, State, StateDir};
 use super::{
     Wait, admit, ago, cost, elapsed, forced_pressure, holder_of, machine, project, seated,
     system_memory, unix_now, used,
@@ -287,7 +287,7 @@ impl Report<'_> {
                 .records
                 .borrowed
                 .iter()
-                .any(|record| record.device.id == id);
+                .any(|record| record.device.id == id && !given_up(record));
             Some(
                 vec![
                     ("type", held.device.form.as_str().into()),
@@ -309,7 +309,7 @@ impl Report<'_> {
                 ("task", record.kind.task.as_str().into()),
                 ("pid", None::<u32>.into()),
                 ("memory", record.memory.into()),
-                ("managed", true.into()),
+                ("managed", (!given_up(record)).into()),
                 ("idle", Some(self.now.saturating_sub(record.since)).into()),
                 ("tries", record.tries.into()),
             ]
@@ -395,23 +395,29 @@ fn seat_json(seat: &Seat, now: u64) -> Vec<(&'static str, Json)> {
 
 pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> String {
     let age = now.saturating_sub(record.since);
-    let due = is_due(records, record, idle, now);
-    let mut plan = match record.closer {
-        Some(closer) => format!("끄는 중 (pid {})", closer.pid),
+    let mut plan = match record.mark {
+        Some(mark) if mark.closer.alive() => format!("끄는 중 (pid {})", mark.closer.pid),
+        Some(Mark {
+            tool: Some(tool), ..
+        }) if tool.group_alive() => format!(
+            "끄던 정리가 죽음, 남은 끄기 도구(pid {})가 끝나기를 기다림",
+            tool.pid
+        ),
+        Some(_) => "끄던 정리가 죽음, 다음 seat나 clean --delete가 상태를 다시 봄".to_owned(),
+        None if given_up(record) => "관리 중단, 켜져 있음".to_owned(),
         None if record.owner.is_some() => {
             "켠 seat가 사라짐, 다음 seat나 clean --delete가 정리".to_owned()
         }
-        None if due && record.tries >= TRIES => {
-            "다음 seat나 clean --delete가 관리를 멈춤".to_owned()
+        None if is_due(records, record, idle, now) => {
+            format!("유휴 {}, 다음 seat나 clean --delete가 끔", elapsed(age))
         }
-        None if due => format!("유휴 {}, 다음 seat나 clean --delete가 끔", elapsed(age)),
         None => format!(
             "유휴 {}, {} 뒤 끔",
             elapsed(age),
             elapsed(idle.saturating_sub(age))
         ),
     };
-    if record.closer.is_none() && record.tries > 0 {
+    if record.mark.is_none() && record.tries > 0 {
         plan += &format!(" (끄기 {}번 실패)", record.tries);
     }
     format!(

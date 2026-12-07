@@ -61,8 +61,14 @@ pub struct Borrowed {
     pub memory: u64,
     pub since: u64,
     pub owner: Option<ProcessId>,
-    pub closer: Option<ProcessId>,
+    pub mark: Option<Mark>,
     pub tries: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub closer: ProcessId,
+    pub tool: Option<ProcessId>,
 }
 
 pub struct Records {
@@ -196,7 +202,13 @@ impl Borrowed {
             memory: fields.number("memory")?,
             since: fields.number("since")?,
             owner: fields.optional_id("owner_pid", "owner_start")?,
-            closer: fields.optional_id("closer_pid", "closer_start")?,
+            mark: match fields.optional_id("closer_pid", "closer_start")? {
+                Some(closer) => Some(Mark {
+                    closer,
+                    tool: fields.optional_id("tool_pid", "tool_start")?,
+                }),
+                None => None,
+            },
             tries: fields.optional("tries")?.unwrap_or(0),
         })
     }
@@ -214,14 +226,24 @@ impl Borrowed {
             pairs.push(("owner_pid", owner.pid.to_string()));
             pairs.push(("owner_start", owner.start.to_string()));
         }
-        if let Some(closer) = self.closer {
-            pairs.push(("closer_pid", closer.pid.to_string()));
-            pairs.push(("closer_start", closer.start.to_string()));
+        if let Some(mark) = self.mark {
+            pairs.push(("closer_pid", mark.closer.pid.to_string()));
+            pairs.push(("closer_start", mark.closer.start.to_string()));
+            if let Some(tool) = mark.tool {
+                pairs.push(("tool_pid", tool.pid.to_string()));
+                pairs.push(("tool_start", tool.start.to_string()));
+            }
         }
         if self.tries > 0 {
             pairs.push(("tries", self.tries.to_string()));
         }
         render(&pairs)
+    }
+}
+
+impl Mark {
+    pub fn live(self) -> bool {
+        self.closer.alive() || self.tool.is_some_and(ProcessId::group_alive)
     }
 }
 
@@ -462,10 +484,7 @@ fn scan(dir: &StateDir) -> Result<Scan, String> {
     let mut borrowed = Vec::new();
     for path in entries(&dir.root, "borrowed")? {
         match read(&dir.root.join(&path), Borrowed::parse) {
-            Some(record) => borrowed.push(Borrowed {
-                closer: record.closer.filter(|closer| closer.alive()),
-                ..record
-            }),
+            Some(record) => borrowed.push(record),
             None => mark(path, Reason::Unreadable),
         }
     }
