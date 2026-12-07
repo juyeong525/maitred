@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -13,6 +14,16 @@ const DD: &str = "/bin/dd if=/dev/zero bs=64m count=1 2>/dev/null";
 const LIMIT: Duration = Duration::from_secs(5);
 const THREE_POLLS: Duration = Duration::from_millis(600);
 const TICK: Duration = Duration::from_millis(20);
+const PHONE: &str = "00000000-0000AAAA1111BBBB";
+const PHONE_ALIAS: &str = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+const SERIAL: &str = "TESTSERIAL01";
+const ADB: &str = "* daemon not running; starting now at tcp:5037\n\
+    * daemon started successfully\n\
+    List of devices attached\n\
+    TESTSERIAL01   device usb:1-1 product:testprod model:Test_Pixel device:testdev transport_id:1\n\
+    emulator-5554  device product:sdk_phone model:sdk_phone_arm64 device:emu64a transport_id:2\n\
+    TESTSERIAL02   unauthorized usb:1-2 transport_id:3\n\
+    \n";
 
 fn within(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + limit;
@@ -58,7 +69,7 @@ fn memsize() -> u64 {
     sysctl("hw.memsize")
 }
 
-fn device() -> String {
+fn machine() -> String {
     format!(
         "{} cores, {:.1}G",
         sysctl("hw.ncpu"),
@@ -117,6 +128,45 @@ fn waiting(queue: &str) -> Vec<&str> {
     sizes(queue).into_iter().map(|(task, _)| task).collect()
 }
 
+fn phone(udid: &str, identifier: &str, reality: &str, state: &str, name: &str) -> String {
+    format!(
+        r#"{{"identifier": "{identifier}",
+            "capabilities": [{{"name": "Install", "featureIdentifier": "com.example.install"}}],
+            "properties": {{
+                "hardware": {{"reality": "{reality}", "udid": "{udid}", "supportsSiri": true,
+                    "cpuType": {{"type": 16777228, "subtype": -2}}, "supportedBiometrics": ["faceID"]}},
+                "connection": {{"state": "{state}", "transportType": null}},
+                "state": {{"name": "{name}", "bootState": "booted"}}}}}}"#
+    )
+}
+
+fn old_phone(udid: &str, identifier: &str, state: &str, name: &str) -> String {
+    format!(
+        r#"{{"identifier": "{identifier}",
+            "hardwareProperties": {{"reality": "physical", "udid": "{udid}", "cpuType": {{"type": 16777228}}}},
+            "connectionProperties": {{"tunnelState": "{state}", "isMobileDeviceOnly": false}},
+            "deviceProperties": {{"name": "{name}", "osVersionNumber": "17.0.1"}}}}"#
+    )
+}
+
+fn devicectl(devices: &[String]) -> String {
+    format!(
+        r#"{{"info": {{"outcome": "success", "jsonVersion": 5, "elapsed": 1.5e-3}},
+            "result": {{"devices": [{}]}}}}"#,
+        devices.join(", ")
+    )
+}
+
+fn fake_tool(path: &Path, calls: &Path, body: &str) {
+    fs::write(
+        path,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", calls.display()),
+    )
+    .expect("write a fake tool");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .expect("make a fake tool executable");
+}
+
 struct Occupancy {
     running: Vec<String>,
     peak: usize,
@@ -163,16 +213,33 @@ impl Sandbox {
         script: &str,
         adjust: impl FnOnce(&mut Command),
     ) -> Seat {
+        self.launch(name, &[task], script, adjust)
+    }
+
+    fn seat_on(&self, name: &str, device: &str, task: &str, script: &str) -> Seat {
+        self.launch(name, &["--device", device, task], script, |_| {})
+    }
+
+    fn launch(
+        &self,
+        name: &str,
+        args: &[&str],
+        script: &str,
+        adjust: impl FnOnce(&mut Command),
+    ) -> Seat {
         let stderr = File::create(self.dir.join(format!("{name}.err"))).expect("stderr file");
         let mut command = Command::new(BIN);
         command
-            .args(["seat", task, "--", "/bin/sh", "-c"])
+            .arg("seat")
+            .args(args)
+            .args(["--", "/bin/sh", "-c"])
             .arg(format!(
                 "echo $$ > '{}/{name}.group'; {script}",
                 self.dir.display()
             ))
             .current_dir(&self.dir)
             .env("MAITRED_STATE_DIR", &self.dir)
+            .env("MAITRED_DEVICE_TOOLS", self.path("tools"))
             .env("MAITRED_PRESSURE", "normal")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -183,6 +250,57 @@ impl Sandbox {
             dir: self.dir.clone(),
             name: name.to_owned(),
         }
+    }
+
+    fn tools(&self, devicectl: Option<&str>, adb: Option<&str>) {
+        let dir = self.path("tools");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("tools dir");
+        let calls = dir.join("calls");
+        if let Some(json) = devicectl {
+            let fixture = dir.join("devicectl.json");
+            fs::write(&fixture, json).expect("write the devicectl fixture");
+            fake_tool(
+                &dir.join("xcrun"),
+                &calls,
+                &format!(
+                    "case \"$*\" in \"devicectl list devices \"*) ;; *) exit 64 ;; esac\n\
+                     while [ $# -gt 1 ]; do \
+                     [ \"$1\" = --json-output ] && exec /bin/cp '{}' \"$2\"; shift; done\n\
+                     exit 64",
+                    fixture.display()
+                ),
+            );
+        }
+        if let Some(list) = adb {
+            let fixture = dir.join("adb.txt");
+            fs::write(&fixture, list).expect("write the adb fixture");
+            fake_tool(
+                &dir.join("adb"),
+                &calls,
+                &format!(
+                    "[ \"$*\" = \"devices -l\" ] || exit 64\nexec /bin/cat '{}'",
+                    fixture.display()
+                ),
+            );
+        }
+    }
+
+    fn connected(&self) {
+        self.tools(
+            Some(&devicectl(&[phone(
+                PHONE,
+                PHONE_ALIAS,
+                "physical",
+                "connected",
+                "Test Phone",
+            )])),
+            Some(ADB),
+        );
+    }
+
+    fn records(&self) -> usize {
+        fs::read_dir(self.path("seats")).map_or(0, Iterator::count)
     }
 
     fn path(&self, file: &str) -> PathBuf {
@@ -663,14 +781,14 @@ fn a_project_without_a_record_waits_with_the_default_cost() {
 }
 
 #[test]
-fn a_finished_seat_records_its_peak_for_this_device_and_project() {
+fn a_finished_seat_records_its_peak_for_this_machine_and_project() {
     let sandbox = Sandbox::sized("record", GIB, &[("job", 32 * MIB)]);
     let (start, end) = sandbox.run("job", &sandbox.dir, &format!("{DD} | /bin/sleep 0.5"));
 
     let blocks = sandbox.blocks();
     assert_eq!(blocks.len(), 1, "{}", sandbox.read("costs"));
     let block = &blocks[0];
-    assert_eq!(block["device"], device());
+    assert_eq!(block["device"], machine());
     assert_eq!(block["project"], canonical(&sandbox.dir));
     let peak = number(block, "peak.job");
     assert!((64 * MIB..128 * MIB).contains(&peak), "peak {peak}");
@@ -914,5 +1032,378 @@ fn a_run_reuses_its_own_projects_leftover_instead_of_adding_to_it() {
     assert!(
         leftover.group_alive(),
         "the leftover ended before the test did"
+    );
+}
+
+#[test]
+fn an_unknown_device_fails_before_joining_the_queue() {
+    let sandbox = Sandbox::new("unknown-device", 1, &[("job", 1)]);
+    let name = r#"Test \"Phone\" é📱"#;
+    sandbox.tools(
+        Some(&devicectl(&[phone(
+            PHONE,
+            PHONE_ALIAS,
+            "physical",
+            "connected",
+            name,
+        )])),
+        Some(ADB),
+    );
+    let mut seat = sandbox.seat_on("typo", "NOT-A-DEVICE", "job", "echo start typo >> trace");
+    assert_eq!(seat.exit_code(), Some(1), "{}", seat.stderr());
+    assert!(sandbox.started().is_empty());
+    assert_eq!(sandbox.records(), 0);
+
+    let stderr = seat.stderr();
+    for shown in [
+        "NOT-A-DEVICE",
+        PHONE,
+        "Test \"Phone\" é📱",
+        SERIAL,
+        "Test_Pixel",
+    ] {
+        assert!(stderr.contains(shown), "{shown} missing:\n{stderr}");
+    }
+    for hidden in ["emulator-5554", "TESTSERIAL02"] {
+        assert!(!stderr.contains(hidden), "{hidden} listed:\n{stderr}");
+    }
+}
+
+#[test]
+fn an_ios_phone_is_taken_by_its_udid_or_its_coredevice_identifier() {
+    let sandbox = Sandbox::new("ios-ids", 1, &[("job", 1)]);
+    sandbox.connected();
+    for (name, id) in [("udid", PHONE), ("identifier", PHONE_ALIAS)] {
+        let mut seat = sandbox.seat_on(name, id, "job", &format!("echo start {name} >> trace"));
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+    assert_eq!(sandbox.started(), ["udid", "identifier"]);
+}
+
+#[test]
+fn simulators_and_unavailable_phones_are_not_taken() {
+    let simulator = "BBBBBBBB-CCCC-4DDD-8EEE-FFFFFFFFFFFF";
+    let away = "00000000-0000CCCC2222DDDD";
+    let sandbox = Sandbox::new("not-ios", 1, &[("job", 1)]);
+    sandbox.tools(
+        Some(&devicectl(&[
+            phone(
+                simulator,
+                simulator,
+                "simulated",
+                "disconnected",
+                "Test Simulator",
+            ),
+            phone(away, PHONE_ALIAS, "physical", "unavailable", "Away Phone"),
+        ])),
+        None,
+    );
+    for id in [simulator, away] {
+        let mut seat = sandbox.seat_on(id, id, "job", "echo start job >> trace");
+        assert_eq!(seat.exit_code(), Some(1), "{}", seat.stderr());
+    }
+    assert!(sandbox.started().is_empty());
+}
+
+#[test]
+fn paired_but_disconnected_devices_are_neither_taken_nor_listed() {
+    let watch = "00000000-0000AAAA4444BBBB";
+    let old = "00000000-0000CCCC5555DDDD";
+    let sandbox = Sandbox::new("disconnected", 1, &[("job", 1)]);
+    sandbox.tools(
+        Some(&devicectl(&[
+            phone(PHONE, PHONE_ALIAS, "physical", "connected", "Test Phone"),
+            phone(watch, watch, "physical", "disconnected", "Test Watch"),
+            old_phone(old, old, "disconnected", "Old Phone"),
+        ])),
+        None,
+    );
+    for id in [watch, old] {
+        let mut seat = sandbox.seat_on(id, id, "job", "echo start job >> trace");
+        assert_eq!(seat.exit_code(), Some(1), "{}", seat.stderr());
+        let stderr = seat.stderr();
+        assert!(stderr.contains(PHONE), "connected phone missing:\n{stderr}");
+        for hidden in ["Test Watch", "Old Phone"] {
+            assert!(!stderr.contains(hidden), "{hidden} listed:\n{stderr}");
+        }
+    }
+    assert!(sandbox.started().is_empty());
+}
+
+#[test]
+fn a_phone_listed_by_an_older_devicectl_is_taken() {
+    let old = "00000000-0000EEEE3333FFFF";
+    let sandbox = Sandbox::new("old-devicectl", 1, &[("job", 1)]);
+    sandbox.tools(
+        Some(&devicectl(&[old_phone(
+            old,
+            PHONE_ALIAS,
+            "connected",
+            "Old Phone",
+        )])),
+        None,
+    );
+    let mut seat = sandbox.seat_on("old", old, "job", "echo start old >> trace");
+    assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    assert_eq!(sandbox.started(), ["old"]);
+}
+
+#[test]
+fn an_android_serial_is_taken_while_xcrun_is_missing_or_broken() {
+    let sandbox = Sandbox::new("android", 1, &[("job", 1)]);
+    sandbox.tools(None, Some(ADB));
+    let mut missing = sandbox.seat_on("missing", SERIAL, "job", "echo start missing >> trace");
+    assert_eq!(missing.exit_code(), Some(0), "{}", missing.stderr());
+
+    sandbox.tools(Some(r#"{"result": "#), Some(ADB));
+    let mut broken = sandbox.seat_on("broken", SERIAL, "job", "echo start broken >> trace");
+    assert_eq!(broken.exit_code(), Some(0), "{}", broken.stderr());
+    assert_eq!(sandbox.started(), ["missing", "broken"]);
+
+    let mut typo = sandbox.seat_on("typo", "NOT-A-DEVICE", "job", "echo start typo >> trace");
+    assert_eq!(typo.exit_code(), Some(1), "{}", typo.stderr());
+    assert!(typo.stderr().contains("xcrun"), "{}", typo.stderr());
+}
+
+#[test]
+fn emulators_and_unauthorized_android_devices_are_not_taken() {
+    let sandbox = Sandbox::new("not-android", 1, &[("job", 1)]);
+    sandbox.tools(None, Some(ADB));
+    for id in ["emulator-5554", "TESTSERIAL02"] {
+        let mut seat = sandbox.seat_on(id, id, "job", "echo start job >> trace");
+        assert_eq!(seat.exit_code(), Some(1), "{}", seat.stderr());
+    }
+    assert!(sandbox.started().is_empty());
+}
+
+#[test]
+fn a_seat_without_a_device_never_runs_the_device_tools() {
+    let sandbox = Sandbox::new("no-device", 1, &[("job", 1)]);
+    sandbox.connected();
+    let mut plain = sandbox.seat("plain", "job", "echo start plain >> trace");
+    assert_eq!(plain.exit_code(), Some(0), "{}", plain.stderr());
+    assert_eq!(sandbox.read("tools/calls"), "");
+
+    let mut probe = sandbox.seat_on("probe", SERIAL, "job", "echo start probe >> trace");
+    assert_eq!(probe.exit_code(), Some(0), "{}", probe.stderr());
+    assert_ne!(sandbox.read("tools/calls"), "");
+    assert_eq!(sandbox.started(), ["plain", "probe"]);
+}
+
+#[test]
+fn the_udid_and_the_coredevice_identifier_share_one_lock() {
+    let sandbox = Sandbox::new("alias-lock", 2, &[("job", 1)]);
+    sandbox.connected();
+    let mut a = sandbox.seat_on("a", PHONE, "job", &held("a"));
+    assert!(eventually(|| sandbox.started() == ["a"]), "{}", a.stderr());
+    let mut b = sandbox.seat_on("b", PHONE_ALIAS, "job", &held("b"));
+    assert!(
+        eventually(|| waiting(&sandbox.queue()) == ["job"]),
+        "{}",
+        b.stderr()
+    );
+    assert!(sandbox.queue().contains(PHONE), "{}", sandbox.queue());
+    assert!(never(|| sandbox.started() != ["a"]));
+
+    sandbox.release("a");
+    assert!(eventually(|| sandbox.started() == ["a", "b"]));
+    sandbox.release("b");
+    for seat in [&mut a, &mut b] {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+    assert_eq!(sandbox.occupancy().peak, 1, "{}", sandbox.read("trace"));
+}
+
+#[test]
+fn seats_for_one_device_run_one_at_a_time_in_arrival_order() {
+    let names = ["a", "b", "c"];
+    let sandbox = Sandbox::new("one-device", 3, &[("a", 1), ("b", 1), ("c", 1)]);
+    sandbox.connected();
+    let mut seats = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        seats.push(sandbox.seat_on(name, SERIAL, name, &held(name)));
+        assert!(
+            eventually(
+                || sandbox.started() == ["a"] && waiting(&sandbox.queue()) == names[1..=index]
+            ),
+            "{}",
+            sandbox.queue()
+        );
+    }
+
+    for (index, name) in names.iter().enumerate() {
+        assert!(
+            eventually(|| sandbox.started() == names[..=index]),
+            "{}",
+            sandbox.read("trace")
+        );
+        assert!(
+            never(|| sandbox.occupancy().running.len() > 1),
+            "{}",
+            sandbox.read("trace")
+        );
+        sandbox.release(name);
+    }
+    for seat in &mut seats {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+    assert_eq!(sandbox.started(), names);
+    assert_eq!(sandbox.occupancy().peak, 1, "{}", sandbox.read("trace"));
+}
+
+#[test]
+fn seats_for_different_devices_run_together() {
+    let sandbox = Sandbox::new("two-devices", 2, &[("job", 1)]);
+    sandbox.connected();
+    let mut ios = sandbox.seat_on("ios", PHONE, "job", &held("ios"));
+    let mut android = sandbox.seat_on("android", SERIAL, "job", &held("android"));
+    assert!(
+        eventually(|| sandbox.occupancy().running.len() == 2),
+        "{}\n{}",
+        ios.stderr(),
+        android.stderr()
+    );
+    sandbox.release("ios");
+    sandbox.release("android");
+    for seat in [&mut ios, &mut android] {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+}
+
+#[test]
+fn a_seat_waiting_for_a_device_holds_no_memory() {
+    let sandbox = Sandbox::new("bundle", 2, &[("job", 1)]);
+    sandbox.connected();
+    let mut a = sandbox.seat_on("a", SERIAL, "job", &held("a"));
+    assert!(eventually(|| sandbox.started() == ["a"]));
+    let mut b = sandbox.seat_on("b", SERIAL, "job", &held("b"));
+    assert!(eventually(|| waiting(&sandbox.queue()) == ["job"]));
+
+    let mut c = sandbox.seat("c", "job", &held("c"));
+    assert!(
+        eventually(|| sandbox.started() == ["a", "c"]),
+        "{}",
+        c.stderr()
+    );
+    assert_eq!(waiting(&sandbox.queue()), ["job"]);
+
+    sandbox.release("a");
+    assert!(eventually(|| sandbox.started() == ["a", "c", "b"]));
+    sandbox.release("b");
+    sandbox.release("c");
+    for seat in [&mut a, &mut b, &mut c] {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+}
+
+#[test]
+fn a_waiter_whose_device_frees_is_not_passed_again() {
+    let sandbox = Sandbox::new("device-turn", 2, &[("small", 1), ("big", 2)]);
+    sandbox.connected();
+    let mut a = sandbox.seat_on("a", SERIAL, "small", &held("a"));
+    assert!(eventually(|| sandbox.started() == ["a"]));
+    let mut b = sandbox.seat_on("b", SERIAL, "big", &held("b"));
+    assert!(eventually(|| waiting(&sandbox.queue()) == ["big"]));
+    let mut c = sandbox.seat("c", "small", &held("c"));
+    assert!(eventually(|| sandbox.started() == ["a", "c"]));
+
+    sandbox.release("a");
+    assert_eq!(a.exit_code(), Some(0), "{}", a.stderr());
+    let mut e = sandbox.seat("e", "small", &held("e"));
+    assert!(eventually(|| waiting(&sandbox.queue()) == ["big", "small"]));
+    assert!(
+        never(|| sandbox.started().len() > 2),
+        "{}",
+        sandbox.read("trace")
+    );
+
+    sandbox.release("c");
+    assert!(eventually(|| sandbox.started() == ["a", "c", "b"]));
+    assert!(never(|| sandbox.started().len() > 3));
+    sandbox.release("b");
+    assert!(eventually(|| sandbox.started() == ["a", "c", "b", "e"]));
+    sandbox.release("e");
+    for seat in [&mut b, &mut c, &mut e] {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+}
+
+#[test]
+fn a_device_stays_held_while_its_command_outlives_the_seat() {
+    let sandbox = Sandbox::new("device-orphan", 2, &[("job", 1)]);
+    sandbox.connected();
+    let mut a = sandbox.seat_on("a", SERIAL, "job", &held("a"));
+    assert!(eventually(|| sandbox.started() == ["a"]));
+    assert!(eventually(|| a.group_recorded()));
+    a.kill();
+
+    let mut b = sandbox.seat_on("b", SERIAL, "job", "echo start b >> trace");
+    assert!(
+        eventually(|| waiting(&sandbox.queue()) == ["job"]),
+        "{}",
+        b.stderr()
+    );
+    assert!(never(|| sandbox.started() != ["a"]));
+    assert!(a.group_alive());
+
+    a.kill_group();
+    assert_eq!(b.exit_code(), Some(0), "{}", b.stderr());
+    assert_eq!(sandbox.started(), ["a", "b"]);
+}
+
+#[test]
+fn queue_shows_the_device_a_seat_waits_for() {
+    let sandbox = Sandbox::new("device-queue", 2, &[("holder", 1), ("next", 1)]);
+    sandbox.connected();
+    let mut holder = sandbox.seat_on("holder", SERIAL, "holder", &held("holder"));
+    assert!(eventually(|| sandbox.started() == ["holder"]));
+    let mut next = sandbox.seat_on("next", SERIAL, "next", "echo start next >> trace");
+    assert!(eventually(|| waiting(&sandbox.queue()) == ["next"]));
+
+    let queue = sandbox.queue();
+    assert_eq!(sizes(&queue), [("next", "1.0G")], "{queue}");
+    assert!(
+        queue
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains(SERIAL)),
+        "{queue}"
+    );
+    let reason = format!("기기 {SERIAL} 사용 중 (holder");
+    assert!(
+        eventually(|| next.stderr().contains(&reason)),
+        "{}",
+        next.stderr()
+    );
+
+    sandbox.release("holder");
+    for seat in [&mut holder, &mut next] {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+}
+
+#[test]
+fn a_nested_seat_takes_only_the_device_its_outer_seat_holds() {
+    let sandbox = Sandbox::new("nested-device", 1, &[("outer", 1), ("inner", 1)]);
+    sandbox.connected();
+    let inner = |name: &str, device: &str| {
+        format!("'{BIN}' seat --device {device} inner -- /bin/sh -c 'echo start {name} >> trace'")
+    };
+    let mut outer = sandbox.seat_on(
+        "outer",
+        PHONE,
+        "outer",
+        &format!(
+            "{} && {}",
+            inner("same", PHONE_ALIAS),
+            inner("other", SERIAL)
+        ),
+    );
+    assert_eq!(outer.exit_code(), Some(1), "{}", outer.stderr());
+    assert_eq!(sandbox.started(), ["same"]);
+    assert!(
+        outer.stderr().contains(&format!("--device {SERIAL}")),
+        "{}",
+        outer.stderr()
     );
 }
