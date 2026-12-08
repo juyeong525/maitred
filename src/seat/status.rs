@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 
-use super::borrow::{given_up, is_due};
+use super::borrow::{Sweeper, given_up, is_due};
 use super::config::Config;
 use super::costs::Peak;
+use super::device::{Device, Form};
 use super::state::{Borrowed, Kind, Mark, Reason, Records, Scan, Seat, Stale, State, StateDir};
 use super::{
     Wait, admit, ago, cost, elapsed, forced_pressure, holder_of, machine, project, seated,
@@ -296,6 +297,7 @@ impl Report<'_> {
                     ("pid", Some(seat.id.pid).into()),
                     ("memory", held.memory.into()),
                     ("managed", managed.into()),
+                    ("closing", false.into()),
                     ("idle", None::<u64>.into()),
                     ("tries", 0u32.into()),
                 ]
@@ -309,7 +311,11 @@ impl Report<'_> {
                 ("task", record.kind.task.as_str().into()),
                 ("pid", None::<u32>.into()),
                 ("memory", record.memory.into()),
-                ("managed", (!given_up(record)).into()),
+                (
+                    "managed",
+                    (!given_up(record) || record.mark.is_some()).into(),
+                ),
+                ("closing", record.mark.is_some().into()),
                 ("idle", Some(self.now.saturating_sub(record.since)).into()),
                 ("tries", record.tries.into()),
             ]
@@ -407,14 +413,14 @@ pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> Stri
             tool.pid
         ),
         Some(Mark { closer: None, .. }) => {
-            "꺼지는 중, 다음 seat나 clean --delete가 꺼졌는지 다시 봄".to_owned()
+            "꺼지는 중에서 멈춤, 이 기기를 기다리는 seat나 clean --delete가 다시 봄".to_owned()
         }
         Some(_) => "끄던 정리가 죽음, 다음 seat나 clean --delete가 상태를 다시 봄".to_owned(),
         None if given_up(record) => "관리 중단, 켜져 있음".to_owned(),
         None if record.owner.is_some() => {
             "켠 seat가 사라짐, 다음 seat나 clean --delete가 정리".to_owned()
         }
-        None if is_due(records, record, idle, now) => {
+        None if is_due(records, record, idle, now, Sweeper::Clean) => {
             format!("유휴 {}, 다음 seat나 clean --delete가 끔", elapsed(age))
         }
         None => format!(
@@ -431,6 +437,14 @@ pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> Stri
     {
         plan += &format!(" (끄기 {}번 실패)", record.tries);
     }
+    if let Some(Mark {
+        closer: None,
+        serial,
+        ..
+    }) = &record.mark
+    {
+        plan += &by_hand(&record.device, serial.as_deref());
+    }
     format!(
         "{}  {}  {}  {}  {}  {plan}",
         record.device.form.label(),
@@ -439,6 +453,14 @@ pub fn parked(record: &Borrowed, records: &Records, idle: u64, now: u64) -> Stri
         record.kind.task,
         short(&record.kind.project)
     )
+}
+
+fn by_hand(device: &Device, serial: Option<&str>) -> String {
+    match (device.form, serial) {
+        (Form::Emulator, Some(serial)) => format!(". 직접 끄세요: adb -s {serial} emu kill"),
+        (Form::Emulator, None) => ". 에뮬레이터를 직접 끄세요".to_owned(),
+        _ => format!(". 직접 끄세요: xcrun simctl shutdown {}", device.id),
+    }
 }
 
 fn device(seat: &Seat) -> String {

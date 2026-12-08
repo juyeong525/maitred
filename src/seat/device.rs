@@ -105,7 +105,12 @@ pub fn power(device: &Device, sent: Option<&str>, tools: &Tools) -> Result<Power
             .find(|sim| sim.udid == device.id)
             .map_or(Power::Off, |sim| sim.power)),
         Form::Emulator => {
-            let text = attached(&tools.adb)?;
+            let text = match attached(&tools.adb) {
+                Ok((text, false)) => text,
+                Ok((_, true)) => return Ok(Power::Changing),
+                Err(_) if sent.is_some() => return Ok(Power::Changing),
+                Err(err) => return Err(err),
+            };
             let mut power = Power::Off;
             for (serial, state) in listed(&text).filter_map(emulator) {
                 match avd_name(&tools.adb, serial) {
@@ -144,7 +149,7 @@ pub fn serial(device: &Device, tools: &Tools) -> Result<Option<String>, String> 
     if device.form != Form::Emulator {
         return Ok(None);
     }
-    let text = attached(&tools.adb)?;
+    let (text, _) = attached(&tools.adb)?;
     Ok(listed(&text)
         .filter_map(emulator)
         .map(|(serial, _)| serial)
@@ -207,7 +212,7 @@ pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
         Err(problem) => notes.push(note("iOS 시뮬레이터", &problem)),
     }
     match attached(&tools.adb) {
-        Ok(text) => {
+        Ok((text, _)) => {
             let phones: Vec<Connected> = listed(&text).filter_map(android_device).collect();
             if phones.iter().any(|phone| phone.answers(requested)) {
                 return Ok(found(Form::Physical));
@@ -366,7 +371,7 @@ fn simulators(xcrun: &[PathBuf]) -> Result<Vec<Simulator>, String> {
         &["simctl", "list", "devices", "--json"].map(OsStr::new),
         None,
     )?;
-    let json = String::from_utf8(out)
+    let json = String::from_utf8(out.stdout)
         .ok()
         .and_then(|text| Json::parse(&text));
     let Some(Json::Object(runtimes)) = json.as_ref().and_then(|json| json.get("devices")) else {
@@ -392,9 +397,16 @@ fn simulator(entry: &Json) -> Option<Simulator> {
     })
 }
 
-fn attached(adb: &[PathBuf]) -> Result<String, String> {
+fn attached(adb: &[PathBuf]) -> Result<(String, bool), String> {
     let out = run("adb", adb, &["devices", "-l"].map(OsStr::new), None)?;
-    String::from_utf8(out).map_err(|_| "adb devices 출력을 읽지 못함".to_owned())
+    let started = [&out.stdout, &out.stderr].into_iter().any(|bytes| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .any(|line| line.starts_with("* daemon"))
+    });
+    let text =
+        String::from_utf8(out.stdout).map_err(|_| "adb devices 출력을 읽지 못함".to_owned())?;
+    Ok((text, started))
 }
 
 fn listed(text: &str) -> impl Iterator<Item = &str> {
@@ -434,13 +446,13 @@ fn avd_name(adb: &[PathBuf], serial: &str) -> Option<String> {
         None,
     )
     .ok()?;
-    let text = String::from_utf8(out).ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
     text.lines().next().and_then(avd).map(str::to_owned)
 }
 
 fn avds(emulator: &[PathBuf]) -> Result<Vec<String>, String> {
     let out = run("emulator", emulator, &["-list-avds"].map(OsStr::new), None)?;
-    let text = String::from_utf8(out).map_err(|_| "emulator 출력을 읽지 못함")?;
+    let text = String::from_utf8(out.stdout).map_err(|_| "emulator 출력을 읽지 못함")?;
     Ok(text.lines().filter_map(avd).map(str::to_owned).collect())
 }
 
@@ -456,7 +468,7 @@ fn run(
     candidates: &[PathBuf],
     args: &[&OsStr],
     gate: Option<Gate>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Output, String> {
     for program in candidates {
         let out = match output(program, args, gate) {
             Ok(Some(out)) => out,
@@ -467,7 +479,7 @@ fn run(
             Err(err) => return Err(format!("{name}: {err}")),
         };
         if out.status.success() {
-            return Ok(out.stdout);
+            return Ok(out);
         }
         let ended = out.status.code().map_or_else(
             || "시그널로 끝남".to_owned(),

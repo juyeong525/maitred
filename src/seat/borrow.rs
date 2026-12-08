@@ -8,6 +8,7 @@ use super::{CLEAN, elapsed, holder_of, unix_now};
 use crate::memory::ProcessId;
 
 pub const TRIES: u32 = 3;
+const REREAD: u64 = 30;
 
 type Started<'a> = &'a dyn Fn(ProcessId, Option<&str>) -> Result<(), String>;
 
@@ -16,6 +17,12 @@ enum End {
     Idle,
     Failed(String),
     Unsettled(String),
+}
+
+#[derive(Clone, Copy)]
+pub enum Sweeper<'a> {
+    Clean,
+    Seat(Option<&'a Device>),
 }
 
 pub struct Marked {
@@ -83,17 +90,22 @@ pub fn release(locked: &Locked, seat: &Seat) -> Result<(), String> {
     }
 }
 
-pub fn due(records: &Records, idle: u64, now: u64) -> impl Iterator<Item = &Borrowed> {
+pub fn due<'a>(
+    records: &'a Records,
+    idle: u64,
+    now: u64,
+    by: Sweeper<'a>,
+) -> impl Iterator<Item = &'a Borrowed> {
     records
         .borrowed
         .iter()
-        .filter(move |record| is_due(records, record, idle, now))
+        .filter(move |record| is_due(records, record, idle, now, by))
 }
 
-pub fn is_due(records: &Records, record: &Borrowed, idle: u64, now: u64) -> bool {
+pub fn is_due(records: &Records, record: &Borrowed, idle: u64, now: u64, by: Sweeper) -> bool {
     holder_of(records, &record.device.id).is_none()
         && match (&record.mark, record.owner) {
-            (Some(mark), _) => !mark.live(),
+            (Some(mark), _) => !mark.live() && (mark.closer.is_some() || by.rereads(record, now)),
             (None, Some(owner)) => records.seats.iter().all(|seat| seat.id != owner),
             (None, None) => now.saturating_sub(record.since) >= idle,
         }
@@ -103,21 +115,33 @@ pub fn given_up(record: &Borrowed) -> bool {
     record.tries >= TRIES
 }
 
+impl Sweeper<'_> {
+    fn rereads(self, record: &Borrowed, now: u64) -> bool {
+        match self {
+            Self::Clean => true,
+            Self::Seat(wanted) => {
+                wanted == Some(&record.device) && now.saturating_sub(record.since) >= REREAD
+            }
+        }
+    }
+}
+
 pub fn sweep(
     dir: &StateDir,
     idle: u64,
     tools: &Tools,
     me: ProcessId,
+    by: Sweeper,
     say: fn(&str),
 ) -> Result<Vec<String>, String> {
-    let marked = mark(&dir.lock()?, idle, me)?;
+    let marked = mark(&dir.lock()?, idle, me, by)?;
     settle(dir, marked, tools, me, say)
 }
 
-pub fn mark(locked: &Locked, idle: u64, me: ProcessId) -> Result<Vec<Marked>, String> {
+pub fn mark(locked: &Locked, idle: u64, me: ProcessId, by: Sweeper) -> Result<Vec<Marked>, String> {
     let records = locked.load()?;
     let mut marked = Vec::new();
-    for record in due(&records, idle, unix_now()) {
+    for record in due(&records, idle, unix_now(), by) {
         let reread = given_up(record);
         let taken = record.mark.clone();
         let record = Borrowed {
@@ -257,10 +281,12 @@ fn borrowed(delete: bool) -> Result<Vec<String>, String> {
     if delete {
         let me = ProcessId::of(process::id()).ok_or("자기 프로세스를 읽지 못했습니다")?;
         let tools = Tools::locate(&dir);
-        return sweep(&dir, config.idle, &tools, me, |line| println!("{line}"));
+        return sweep(&dir, config.idle, &tools, me, Sweeper::Clean, |line| {
+            println!("{line}")
+        });
     }
     let now = unix_now();
-    let due: Vec<&Borrowed> = due(&records, config.idle, now)
+    let due: Vec<&Borrowed> = due(&records, config.idle, now, Sweeper::Clean)
         .filter(|record| !given_up(record))
         .collect();
     if due.is_empty() {

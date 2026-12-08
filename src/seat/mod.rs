@@ -19,6 +19,7 @@ use crate::exit;
 use crate::git;
 use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
 use crate::size;
+use borrow::Sweeper;
 pub use borrow::devices;
 use config::Config;
 use costs::Costs;
@@ -103,7 +104,9 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     reserve(&mut seat, &locked.costs()?, &machine, defaults);
     locked.write_seat(&seat)?;
     drop(locked);
-    sweep(&dir, config.idle, &tools, seat.id);
+    let wanted = seat.device().cloned();
+    let by = Sweeper::Seat(wanted.as_ref());
+    sweep(&dir, config.idle, &tools, seat.id, by);
 
     let joined = Instant::now();
     let mut announced = false;
@@ -123,7 +126,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
             Some(pressure) => pressure,
             None => system_memory()?.pressure,
         };
-        let due = borrow::due(&records, config.idle, unix_now())
+        let due = borrow::due(&records, config.idle, unix_now(), by)
             .next()
             .is_some();
         match admit(&seat, &records, pressure, budget) {
@@ -140,7 +143,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
         }
         drop(locked);
         if due {
-            sweep(&dir, config.idle, &tools, seat.id);
+            sweep(&dir, config.idle, &tools, seat.id, by);
         }
         thread::sleep(POLL);
     }
@@ -164,7 +167,7 @@ fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitC
     });
     let marked = dir.lock().and_then(|locked| {
         leave(&locked, &seat, &machine, run.as_ref().ok())?;
-        borrow::mark(&locked, config.idle, seat.id)
+        borrow::mark(&locked, config.idle, seat.id, Sweeper::Seat(None))
     });
     report(marked.and_then(|marked| borrow::settle(&dir, marked, &tools, seat.id, say)));
     match run {
@@ -178,8 +181,8 @@ fn say(line: &str) {
     eprintln!("{SEAT} {line}");
 }
 
-fn sweep(dir: &StateDir, idle: u64, tools: &Tools, me: ProcessId) {
-    report(borrow::sweep(dir, idle, tools, me, say));
+fn sweep(dir: &StateDir, idle: u64, tools: &Tools, me: ProcessId, by: Sweeper) {
+    report(borrow::sweep(dir, idle, tools, me, by, say));
 }
 
 fn report(swept: Result<Vec<String>, String>) {
