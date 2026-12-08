@@ -8,6 +8,7 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 - `seat`가 자리를 정하는 방법과 설정: [docs/seat.md](docs/seat.md)
 - `status`가 보여 주는 것과 `--json` 형식: [docs/status.md](docs/status.md)
 - 시뮬레이터와 에뮬레이터를 빌려 주고 끄는 규칙: [docs/borrow.md](docs/borrow.md)
+- `setup`이 쓸 작업을 고르고 예산을 정하는 방법: [docs/setup.md](docs/setup.md)
 
 ## 명령
 
@@ -17,7 +18,7 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 | `maitred queue` | 기다리는 작업과 기다리는 이유를 줄 순서대로 보여 준다 |
 | `maitred status [--json]` | 예산, 앉은 작업, 대기 작업, 남은 데몬, 켜 둔 시뮬레이터와 에뮬레이터, 작업 비용을 보여 준다. `--json`은 에이전트용이다 |
 | `maitred clean` | 해제된 워크트리의 캐시와 유휴 기준 시간이 지난 시뮬레이터·에뮬레이터를 미리 보고, `--delete`로 지우고 끈다. `--costs`는 기록된 작업 비용을 다룬다 |
-| `maitred setup` | 아직 구현되지 않았다(#7) |
+| `maitred setup [--use <작업,...>] [--dry-run] [--measure <작업> -- <명령>]` | 맥마다 한 번 돌린다. 깔린 것과 최근 30일 안에 쓴 것으로 작업을 고르고, 평소 앱 몫을 3번 재서 예산을 정하고, 동시에 들어가는 작업 수를 보고한다. config에는 `usual_apps`만 쓴다 |
 
 ## 개발
 
