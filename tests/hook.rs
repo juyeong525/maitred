@@ -2,8 +2,12 @@
 #[path = "../src/json.rs"]
 mod json;
 
+use std::env;
+use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::process::{self, Command, Stdio};
 
 use json::Json;
 
@@ -150,6 +154,19 @@ const NEW: &[(Verdict, &str)] = &[
         "xcrun simctl shutdown 5C1E9A52-1111-2222-3333-444455556666",
     ),
     (Allow, "xcrun simctl boot"),
+    (
+        Deny,
+        "xcrun simctl bootstatus 5C1E9A52-1111-2222-3333-444455556666 -b",
+    ),
+    (
+        Allow,
+        "xcrun simctl bootstatus 5C1E9A52-1111-2222-3333-444455556666",
+    ),
+    (Deny, "sh gradlew build"),
+    (Deny, "bash ./gradlew assembleDebug"),
+    (Deny, "bash -x ./gradlew assembleDebug"),
+    (Allow, "sh gradlew --version"),
+    (Allow, "sh"),
     (
         Allow,
         "maitred seat --device 5C1E9A52-1111-2222-3333-444455556666 ios-build -- \
@@ -391,6 +408,18 @@ fn suggested_command_inserts_seat_and_keeps_the_rest_byte_for_byte() {
             "maitred seat --device 5C1E9A52-1111-2222-3333-444455556666 ios-sim -- xcrun simctl boot 5C1E9A52-1111-2222-3333-444455556666",
         ),
         (
+            "xcrun simctl bootstatus 5C1E9A52-1111-2222-3333-444455556666 -b",
+            "maitred seat --device 5C1E9A52-1111-2222-3333-444455556666 ios-sim -- xcrun simctl bootstatus 5C1E9A52-1111-2222-3333-444455556666 -b",
+        ),
+        (
+            "xcodebuild test -destination 'platform=iOS Simulator,name=iPhone 16' -destination 'platform=iOS Simulator,id=5C1E9A52-1111-2222-3333-444455556666'",
+            "maitred seat --device 5C1E9A52-1111-2222-3333-444455556666 ios-build -- xcodebuild test -destination 'platform=iOS Simulator,name=iPhone 16' -destination 'platform=iOS Simulator,id=5C1E9A52-1111-2222-3333-444455556666'",
+        ),
+        (
+            "cd android && sh gradlew build",
+            "cd android && maitred seat gradle-build -- sh gradlew build",
+        ),
+        (
             "time xcodebuild build",
             "time maitred seat ios-build -- xcodebuild build",
         ),
@@ -549,6 +578,194 @@ fn unreadable_input_prints_a_system_message_and_does_not_block() {
                 .and_then(Json::as_str)
                 .is_some_and(|message| message.contains("maitred")),
             "{shown}: {out}"
+        );
+    }
+}
+
+const AVD: &str = "Test_AVD";
+
+struct Stage {
+    dir: PathBuf,
+}
+
+impl Stage {
+    fn new() -> Self {
+        let dir = env::temp_dir().join(format!("maitred-hook-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tools")).expect("tools dir");
+        fs::create_dir_all(dir.join("home")).expect("home dir");
+        let stage = Self { dir };
+        fs::write(
+            stage.dir.join("config"),
+            "headroom = 0\nusual_apps = 0\ncost.ios-build = 1M\ncost.ios-sim = 1M\n\
+             cost.android-emu = 1M\ncost.gradle-build = 1M\n",
+        )
+        .expect("write config");
+        let sims = format!(
+            r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{{"udid":"{UDID}","isAvailable":true,"state":"Shutdown","name":"Test Sim"}}]}}}}"#
+        );
+        stage.tool(
+            "xcrun",
+            &format!(
+                r#"case "$1 $2" in
+"devicectl list")
+    while [ $# -gt 1 ]; do
+        [ "$1" = --json-output ] && echo '{{"result":{{"devices":[]}}}}' > "$2"
+        shift
+    done ;;
+"simctl list") echo '{sims}' ;;
+esac"#
+            ),
+        );
+        stage.tool("adb", "echo 'List of devices attached'");
+        stage.tool(
+            "emulator",
+            &format!("[ \"$1\" != -list-avds ] || echo {AVD}"),
+        );
+        stage.tool("xcodebuild", "");
+        stage.tool("udid", &format!("echo {UDID}"));
+        fs::write(
+            stage.dir.join("gradlew"),
+            format!(
+                "echo \"gradlew $*\" >> '{}'\n",
+                stage.dir.join("calls").display()
+            ),
+        )
+        .expect("write a gradlew that is not executable");
+        symlink(BIN, stage.dir.join("tools/maitred")).expect("link maitred");
+        stage
+    }
+
+    fn tool(&self, name: &str, body: &str) {
+        let path = self.dir.join("tools").join(name);
+        let calls = self.dir.join("calls");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}\n",
+                calls.display()
+            ),
+        )
+        .expect("write a fake tool");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("make a fake tool executable");
+    }
+
+    fn run(&self, command: &str) -> (Option<i32>, String, Vec<String>) {
+        let _ = fs::remove_file(self.dir.join("calls"));
+        let tools = self.dir.join("tools");
+        let out = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&self.dir)
+            .env_clear()
+            .env("HOME", self.dir.join("home"))
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("MAITRED_STATE_DIR", &self.dir)
+            .env("MAITRED_DEVICE_TOOLS", &tools)
+            .env("MAITRED_PRESSURE", "normal")
+            .env("UDID", UDID)
+            .env("AVD", AVD)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed to run the suggested command");
+        let calls = fs::read_to_string(self.dir.join("calls")).unwrap_or_default();
+        (
+            out.status.code(),
+            text(out.stderr),
+            calls
+                .lines()
+                .filter(|call| !call.contains("list") && !call.starts_with("adb "))
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn runs_through_seat(stage: &Stage, command: &str, ran: &[&str]) -> Option<String> {
+    let Some(suggested) = seated(command) else {
+        return Some(format!("not denied: {command:?}"));
+    };
+    let (code, stderr, calls) = stage.run(&suggested);
+    let ran: Vec<String> = ran
+        .iter()
+        .map(|call| call.replace("@UDID@", UDID).replace("@AVD@", AVD))
+        .collect();
+    (code != Some(0) || calls != ran).then(|| {
+        format!(
+            "{command:?}\n  suggested {suggested:?}\n  exit {code:?}, ran {calls:?}, expected {ran:?}\n  {stderr}"
+        )
+    })
+}
+
+#[test]
+fn suggested_command_runs_through_seat_when_the_device_is_a_shell_expansion() {
+    let stage = Stage::new();
+    let cases: &[(&str, &[&str])] = &[
+        (
+            r#"xcodebuild test -destination "platform=iOS Simulator,id=$UDID""#,
+            &["xcodebuild test -destination platform=iOS Simulator,id=@UDID@"],
+        ),
+        (
+            r#"xcodebuild test -destination "platform=iOS Simulator,id=${UDID}""#,
+            &["xcodebuild test -destination platform=iOS Simulator,id=@UDID@"],
+        ),
+        (
+            "xcodebuild test -destination id=$UDID",
+            &["xcodebuild test -destination id=@UDID@"],
+        ),
+        (
+            r#"xcodebuild test -destination 'name=iPhone 16' -destination "id=$UDID""#,
+            &["xcodebuild test -destination name=iPhone 16 -destination id=@UDID@"],
+        ),
+        (
+            r#"xcrun simctl boot "$UDID""#,
+            &["xcrun simctl boot @UDID@"],
+        ),
+        (
+            r#"xcrun simctl bootstatus "$UDID" -b"#,
+            &["xcrun simctl bootstatus @UDID@ -b"],
+        ),
+        (r#"emulator -avd "$AVD""#, &["emulator -avd @AVD@"]),
+        ("emulator @$AVD -no-window", &["emulator @@AVD@ -no-window"]),
+        (
+            r#"xcodebuild test -destination "platform=iOS Simulator,id=$(udid)""#,
+            &[
+                "udid ",
+                "xcodebuild test -destination platform=iOS Simulator,id=@UDID@",
+            ],
+        ),
+        (
+            "xcodebuild test -destination \"id=`udid`\"",
+            &["udid ", "xcodebuild test -destination id=@UDID@"],
+        ),
+        ("sh gradlew build", &["gradlew build"]),
+        ("bash ./gradlew assembleDebug", &["gradlew assembleDebug"]),
+    ];
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(command, ran)| runs_through_seat(&stage, command, ran))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn suggested_command_keeps_a_live_device_in_seat() {
+    for command in [
+        r#"xcodebuild test -destination "platform=iOS Simulator,id=$UDID""#,
+        r#"xcrun simctl boot "$UDID""#,
+        r#"emulator -avd "$AVD""#,
+    ] {
+        let suggested = seated(command).unwrap_or_default();
+        assert!(
+            suggested.contains(" --device "),
+            "{command:?} -> {suggested:?}"
         );
     }
 }
