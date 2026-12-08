@@ -180,7 +180,7 @@ maitred는 맥에 자리(메모리)가 있을 때만 빌드를 들여보내고, 
   - 동시 실행 수는 seat와 같은 비용 규칙으로 낸다. 빌드와 기기를 함께 고르면 기기 하나를 빼고 남은 예산에 빌드를 채운다.
 - **(#10 결정, [훅](hook.md))** Claude Code 훅은 아래처럼 정했다.
   - 판정은 셸 토큰으로 한다. 명령 글자를 셸처럼 읽어 단순 명령으로 나누고, 명령 자리의 단어만 본다. 따옴표, heredoc, 커밋 메시지, grep 패턴, echo 안의 언급은 데이터다. `maitred`가 명령 자리에 있으면 그 단순 명령 전체를 통과시킨다.
-  - 막는 명령과 작업은 표 하나에 있다. `xcodebuild`, `tuist`는 `ios-build`, `gradlew`, `gradle`은 `gradle-build`, `emulator -avd`는 `android-emu`, `simctl boot`는 `ios-sim`이다. `xcodebuild -destination`의 `id=`, `emulator`의 AVD, `simctl boot`의 UDID는 `--device`가 된다. 그래서 #8의 빌려 쓰기가 빌드가 켠 시뮬레이터에도 걸린다.
+  - 막는 명령과 작업은 표 하나에 있다. `xcodebuild`, `tuist`는 `ios-build`, `gradlew`, `gradle`은 `gradle-build`, `emulator -avd`는 `android-emu`, `simctl boot`와 `simctl bootstatus -b`는 `ios-sim`이다. `xcodebuild -destination`의 `id=`, `emulator`의 AVD, `simctl`의 UDID는 `--device`가 된다. 그래서 #8의 빌려 쓰기가 빌드가 켠 시뮬레이터에도 걸린다.
   - 막을 때는 원래 명령에서 막은 단순 명령 앞에만 `maitred seat ... -- `를 끼운 전체 명령을 돌려준다. 명령을 고쳐 쓰거나 `allow`를 내지는 않는다. `allow`는 Claude Code의 권한 확인을 건너뛰고, 몰래 고친 명령은 에이전트가 모르는 채 줄에서 기다린다.
   - maitred가 없거나 `maitred hook`이 실패하면 막지 않는다. 빌드 명령 글자가 있으면 사용자와 에이전트에게 경고한다. 막으면 다시 실행할 명령도 돌지 않아 빌드를 아예 못 하고, 말없이 통과시키면 강제가 꺼진 것을 아무도 모른다.
   - 플러그인을 켜면 모든 저장소에 건다. 예산이 맥에 하나이기 때문이다.
