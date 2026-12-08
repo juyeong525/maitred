@@ -256,7 +256,7 @@ printf 'List of devices attached\nTESTSERIAL01   device usb:1-1 model:Test_Pixel
         "  [x] ios-sim       시뮬레이터 2대 (iOS-26-3, iOS-27-2), 마지막 사용 2일 전",
         "  [x] gradle-build  ~/.gradle, Gradle 데몬 3일 전",
         "  [ ] android-emu   AVD 1개 (Pixel_9_Pro), AVD 폴더 60일 전",
-        "연결된 실기기 2대 (예산이 아니라 seat --device로 잠근다)",
+        "연결된 실기기 2대 (예산이 아니라 seat --device로 잠급니다)",
         "  iOS      00008150-TEST  Test iPhone",
         "  Android  TESTSERIAL01  Test_Pixel",
         "2차에서 다룰 도구: flutter",
@@ -286,6 +286,7 @@ fn nothing_installed_selects_nothing_and_still_sets_the_budget() {
         assert!(report.lines().any(|line| line == row), "{row:?}:\n{report}");
     }
     assert_eq!(line(&report, "이 맥: "), "이 맥: 고른 작업 없음");
+    assert!(!report.contains("예산보다 큰 작업"), "{report}");
     assert_eq!(sandbox.read("state/config"), "usual_apps = 8192M\n");
 }
 
@@ -418,6 +419,7 @@ fn budget_and_concurrency_come_from_config_and_recorded_costs() {
         "  ios-build       1.0G  기본값  혼자 동시 4개",
         "  ios-sim         1.5G  기록  혼자 동시 2대",
         "  gradle-build   10.0G  기본값  혼자 동시 1개",
+        "예산보다 큰 작업: gradle-build (앉은 작업이 없을 때만 혼자 들어갑니다)",
         "이 맥: iOS 빌드 동시 2개 + 시뮬레이터 1대, 또는 Gradle 빌드 동시 1개",
     ] {
         assert!(
@@ -593,4 +595,36 @@ fn the_memory_override_is_ignored_in_the_default_state_dir() {
             .path("home/Library/Application Support/maitred")
             .exists()
     );
+}
+
+#[test]
+fn a_measurement_that_leaves_no_room_warns_to_rerun_when_idle() {
+    let sandbox = Sandbox::new("doubt");
+    let total = memsize();
+    let run = |cost: u64, used: u64| {
+        sandbox.write("state/config", &format!("cost.ios-build = {cost}\n"));
+        let used = used.to_string();
+        let out = sandbox.setup(
+            &["--dry-run", "--use", "ios-build"],
+            &[used.as_str(); 3].join(","),
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(out.stderr));
+        text(out.stderr)
+    };
+    let advice = "다른 빌드나 에이전트가 도는 동안 잰 값일 수 있습니다. 빌드와 에이전트가 모두 쉴 때 다시 실행하세요. --dry-run은 config에 쓰지 않고 숫자만 보여 줍니다";
+
+    let crowded = run(GIB, total / 5 * 3);
+    assert!(crowded.contains("의 절반을 넘습니다."), "{crowded}");
+    assert!(crowded.contains(advice), "{crowded}");
+
+    let starved = run(total, GIB);
+    assert!(
+        starved.contains("에 고른 작업이 하나도 들어가지 않습니다."),
+        "{starved}"
+    );
+    assert!(!starved.contains("절반"), "{starved}");
+    assert!(starved.contains(advice), "{starved}");
+
+    let calm = run(GIB, GIB);
+    assert!(!calm.contains("주의"), "{calm}");
 }

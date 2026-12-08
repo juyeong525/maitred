@@ -178,7 +178,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
     let phones = device::phones(&tools);
     if !phones.is_empty() {
         println!(
-            "연결된 실기기 {}대 (예산이 아니라 seat --device로 잠근다)",
+            "연결된 실기기 {}대 (예산이 아니라 seat --device로 잠급니다)",
             phones.len()
         );
     }
@@ -224,12 +224,43 @@ fn run(args: Args) -> Result<ExitCode, String> {
             unit(task)
         );
     }
+    let over: Vec<&str> = priced
+        .iter()
+        .filter(|&&(_, cost, _)| cost > budget)
+        .map(|&(task, ..)| task)
+        .collect();
+    if !over.is_empty() {
+        println!(
+            "예산보다 큰 작업: {} (앉은 작업이 없을 때만 혼자 들어갑니다)",
+            over.join(", ")
+        );
+    }
     println!("이 맥: {}", headline(&priced, budget));
     println!(
         "{saved}: usual_apps = {}M ({})",
         usual / MIB,
         path.display()
     );
+    let mut doubts = Vec::new();
+    if usual > total / 2 {
+        doubts.push(format!(
+            "평소 앱 몫 {}가 메모리 {}의 절반을 넘습니다.",
+            size::human(usual),
+            size::human(total)
+        ));
+    }
+    if !priced.is_empty() && priced.iter().all(|&(_, cost, _)| cost > budget) {
+        doubts.push(format!(
+            "예산 {}에 고른 작업이 하나도 들어가지 않습니다.",
+            size::human(budget)
+        ));
+    }
+    if !doubts.is_empty() {
+        eprintln!(
+            "{SETUP} 주의: {} 다른 빌드나 에이전트가 도는 동안 잰 값일 수 있습니다. 빌드와 에이전트가 모두 쉴 때 다시 실행하세요. --dry-run은 config에 쓰지 않고 숫자만 보여 줍니다",
+            doubts.join(" ")
+        );
+    }
     Ok(measured.unwrap_or(ExitCode::SUCCESS))
 }
 
