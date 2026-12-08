@@ -53,7 +53,7 @@ status와 queue는 상태 폴더의 어떤 파일도 만들거나 고치거나 �
 | 앉은 작업 | 작업, 예약한 메모리, seat가 시작한 뒤 지난 시간, seat의 pid, 프로젝트 이름, 잡은 실기기다. 없으면 `앉은 작업 없음` |
 | 대기 | 번호표 순서다. 작업, 비용, 실기기, 지난 시간, pid, 프로젝트 이름, 대기 이유를 보인다. 다음 판정에서 들어갈 대기자는 `곧 들어감`이다. 없으면 `대기 없음` |
 | 남은 데몬 | seat가 끝날 때 남아 아직 살아 있는 프로세스다. 이름, 지금 footprint, pid, 그 seat의 작업과 프로젝트 이름이다. 없으면 구역을 뺀다 |
-| 켜 둔 기기 | maitred가 켰고 지금 아무 seat도 쥐지 않은 시뮬레이터와 에뮬레이터다. 종류, ID, 예산에 센 메모리, 켠 seat의 작업과 프로젝트 이름, 언제 끌지를 보인다. 끄기에 실패한 적이 있으면 `(끄기 N번 실패)`가 붙는다. 세 번 끄지 못한 기기는 `관리 중단, 켜져 있음`이고, 정리가 꺼진 것을 볼 때까지 이 구역에 남아 예산에 든다. 끄던 정리가 죽었으면 남은 끄기 도구를 기다린다거나 다음 정리가 상태를 다시 본다고 보인다([빌려 쓰기](borrow.md#끄던-정리가-죽어도-표시는-남는다)). 끈 뒤 30초 안에 꺼짐을 읽지 못한 기기는 `꺼지는 중, 다음 seat나 clean --delete가 꺼졌는지 다시 봄`이고, 그동안 그 기기를 기다리는 seat는 들어가지 않는다([빌려 쓰기](borrow.md#꺼짐을-읽을-때까지-표시를-지킨다)). seat가 쥔 기기는 앉은 작업 줄에 `기기 <ID>`로 보인다. 없으면 구역을 뺀다 |
+| 켜 둔 기기 | maitred가 켰고 지금 아무 seat도 쥐지 않은 시뮬레이터와 에뮬레이터다. 종류, ID, 예산에 센 메모리, 켠 seat의 작업과 프로젝트 이름, 언제 끌지를 보인다. 끄기에 실패한 적이 있으면 `(끄기 N번 실패)`가 붙는다. 세 번 끄지 못한 기기는 `관리 중단, 켜져 있음`이고, 정리가 꺼진 것을 볼 때까지 이 구역에 남아 예산에 든다. 끄던 정리가 죽었으면 남은 끄기 도구를 기다린다거나 다음 정리가 상태를 다시 본다고 보인다([빌려 쓰기](borrow.md#끄던-정리가-죽어도-표시는-남는다)). 끈 뒤 30초 안에 꺼짐을 읽지 못한 기기는 `꺼지는 중에서 멈춤, 이 기기를 기다리는 seat나 clean --delete가 다시 봄`이고, 끝에 사람이 칠 명령(`직접 끄세요: xcrun simctl shutdown <UDID>`, 에뮬레이터는 `adb -s <시리얼> emu kill`)이 붙는다. 그동안 그 기기를 기다리는 seat는 들어가지 않는다([빌려 쓰기](borrow.md#꺼짐을-읽을-때까지-표시를-지킨다)). seat가 쥔 기기는 앉은 작업 줄에 `기기 <ID>`로 보인다. 없으면 구역을 뺀다 |
 | 비용 | 현재 폴더 프로젝트의 작업마다 seat가 예약할 비용과 기록된 최대 메모리, 잰 지 지난 시간이다. config에 없는 작업의 기록은 비용 칸이 `모르는 작업`이다 |
 | 회수할 기록 | 상태 폴더 안 경로와 이유(`죽음` 또는 `읽을 수 없음`)다. 없으면 구역을 뺀다 |
 
@@ -112,18 +112,19 @@ seat 객체의 필드는 아래와 같다.
 | `task` | 문자열 | 쥔 seat의 작업. 아무도 쥐지 않았으면 그 기기를 켠 seat의 작업 |
 | `pid` | 수 또는 null | 쥔 seat의 pid. 아무도 쥐지 않았으면 null |
 | `memory` | 수 | 예산에 센 기기 메모리. 실기기는 0 |
-| `managed` | 참/거짓 | maitred가 켠 기기라서 끌 수 있으면 참. 세 번 끄지 못해 관리를 멈춘 기기는 거짓이다 |
+| `managed` | 참/거짓 | maitred가 켠 기기라서 끌 수 있거나, 끄는 중이거나, 꺼지기를 기다리면 참. 세 번 끄지 못해 관리를 멈췄고 `closing`이 거짓인 기기는 거짓이다 |
+| `closing` | 참/거짓 | maitred가 끄는 중이거나 꺼진 것을 아직 읽지 못한 기기면 참. 그동안 그 기기를 `--device`로 달라는 seat는 기다린다. 쥔 seat가 있으면 거짓이다 |
 | `idle` | 수 또는 null | 아무도 쥐지 않은 뒤 지난 초. 쥔 seat가 있으면 null |
 | `tries` | 수 | 끄기를 시도했지만 끄지 못한 횟수. 정리가 끄는 중이거나 꺼짐을 기다리는 중이면 지금 시도를 포함한다. 3번 실패하면 maitred는 그 기기를 더 끄지 않는다 |
 
-`pid`가 null이고 `managed`가 거짓인 항목은 세 번 끄지 못해 관리를 멈췄지만 아직 켜져 있는 기기다. 사람용 출력의 `관리 중단, 켜져 있음`과 같다. 정리가 꺼진 것을 볼 때까지 `used`에 든다.
+`pid`가 null이고 `managed`가 거짓인 항목은 세 번 끄지 못해 관리를 멈췄지만 아직 켜져 있는 기기다. 사람용 출력의 `관리 중단, 켜져 있음`과 같다. 정리가 꺼진 것을 볼 때까지 `used`에 든다. 관리를 멈춘 기기라도 `closing`이 참이면 `managed`도 참이다. maitred가 그 기기를 달라는 seat를 아직 막고 있기 때문이다.
 
 `costs.machine`은 비용표가 이 맥을 가리키는 값(코어 수와 메모리 크기)이고, `costs.project`는 status를 실행한 폴더의 프로젝트 경로다. `costs.tasks` 항목은 `task`, `cost`, `default`, `peak`, `peak_at`, `peak_age`다. `cost`는 seat가 이 프로젝트에서 그 작업에 예약할 메모리다. config에 없는 작업이면 `cost`와 `default`가 null이다. 기록이 없으면 `peak`, `peak_at`, `peak_age`가 null이다.
 
 `stale` 항목의 `path`는 상태 폴더 안 경로(예: `seats/1234`)이고, `reason`은 `dead` 또는 `unreadable`이다.
 
 ```json
-{"total":25769803776,"usual_apps":8589934592,"headroom":2147483648,"budget":15032385536,"used":8658403616,"free":6373981920,"pressure":"normal","seated":[{"task":"ios-build","project":"/Users/me/src/maitred/.git","dir":"/Users/me/src/maitred","cmd":"/bin/sleep 40","device":"R5CT1234567","memory":4294967296,"pid":40729,"since":1796619722,"age":3}],"waiting":[{"task":"gradle-build","project":"/Users/me/src/maitred/.git","dir":"/Users/me/src/maitred","cmd":"/usr/bin/true","device":null,"memory":10737418240,"pid":40760,"since":1796619723,"age":2,"position":1,"blocked_by":"budget","reason":"예산 부족 (사용 중 8.1G + 이 작업 10.0G > 예산 14.0G)"}],"daemons":[{"pid":40722,"name":"dd","project":"/Users/me/src/maitred/.git","task":"android-emu","footprint":68469024}],"devices":[{"type":"physical","id":"R5CT1234567","task":"ios-build","pid":40729,"memory":0,"managed":false,"idle":null,"tries":0},{"type":"simulator","id":"11111111-2222-4333-8444-555555555555","task":"ios-sim","pid":null,"memory":4294967296,"managed":true,"idle":720,"tries":0}],"costs":{"machine":"15 cores, 24.0G","project":"/Users/me/src/maitred/.git","tasks":[{"task":"android-emu","cost":4294967296,"default":4294967296,"peak":73713104,"peak_at":1796619722,"peak_age":3},{"task":"gradle-build","cost":10737418240,"default":10737418240,"peak":null,"peak_at":null,"peak_age":null}]},"stale":[]}
+{"total":25769803776,"usual_apps":8589934592,"headroom":2147483648,"budget":15032385536,"used":8658403616,"free":6373981920,"pressure":"normal","seated":[{"task":"ios-build","project":"/Users/me/src/maitred/.git","dir":"/Users/me/src/maitred","cmd":"/bin/sleep 40","device":"R5CT1234567","memory":4294967296,"pid":40729,"since":1796619722,"age":3}],"waiting":[{"task":"gradle-build","project":"/Users/me/src/maitred/.git","dir":"/Users/me/src/maitred","cmd":"/usr/bin/true","device":null,"memory":10737418240,"pid":40760,"since":1796619723,"age":2,"position":1,"blocked_by":"budget","reason":"예산 부족 (사용 중 8.1G + 이 작업 10.0G > 예산 14.0G)"}],"daemons":[{"pid":40722,"name":"dd","project":"/Users/me/src/maitred/.git","task":"android-emu","footprint":68469024}],"devices":[{"type":"physical","id":"R5CT1234567","task":"ios-build","pid":40729,"memory":0,"managed":false,"closing":false,"idle":null,"tries":0},{"type":"simulator","id":"11111111-2222-4333-8444-555555555555","task":"ios-sim","pid":null,"memory":4294967296,"managed":true,"closing":false,"idle":720,"tries":0}],"costs":{"machine":"15 cores, 24.0G","project":"/Users/me/src/maitred/.git","tasks":[{"task":"android-emu","cost":4294967296,"default":4294967296,"peak":73713104,"peak_at":1796619722,"peak_age":3},{"task":"gradle-build","cost":10737418240,"default":10737418240,"peak":null,"peak_at":null,"peak_age":null}]},"stale":[]}
 ```
 
 ## 오류
