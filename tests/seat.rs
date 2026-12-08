@@ -22,9 +22,9 @@ const TICK: Duration = Duration::from_millis(20);
 const PHONE: &str = "00000000-0000AAAA1111BBBB";
 const PHONE_ALIAS: &str = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
 const SERIAL: &str = "TESTSERIAL01";
-const ADB: &str = "* daemon not running; starting now at tcp:5037\n\
-    * daemon started successfully\n\
-    List of devices attached\n\
+const ADB_STARTING: &str = "* daemon not running; starting now at tcp:5037\n\
+    * daemon started successfully\n";
+const ADB: &str = "List of devices attached\n\
     TESTSERIAL01   device usb:1-1 product:testprod model:Test_Pixel device:testdev transport_id:1\n\
     emulator-5554  device product:sdk_phone model:sdk_phone_arm64 device:emu64a transport_id:2\n\
     TESTSERIAL02   unauthorized usb:1-2 transport_id:3\n\
@@ -33,6 +33,8 @@ const SIM: &str = "11111111-2222-4333-8444-555555555555";
 const OTHER_SIM: &str = "66666666-7777-4888-8999-AAAAAAAAAAAA";
 const AVD: &str = "Test_Pixel_API_35";
 const SLOW: Duration = Duration::from_secs(15);
+const QUICK: Duration = Duration::from_secs(1);
+const REREAD: Duration = Duration::from_secs(30);
 const XCRUN_TOOL: &str = r#"T='@TOOLS@'
 slow() { [ ! -e "$T/slow" ] || /bin/sleep "$(/bin/cat "$T/slow")"; }
 shutting() { [ -e "$T/shutting" ] && read -r u _ < "$T/shutting" && [ "$u" = "$1" ]; }
@@ -114,6 +116,17 @@ fi"#;
 const ADB_TOOL: &str = r#"T='@TOOLS@'
 @GONE@
 if [ "$*" = "devices -l" ]; then
+    if [ -e "$T/restart" ] && read -r until how < "$T/restart" && [ "$(/bin/date +%s)" -lt "$until" ]; then
+        echo "* daemon not running; starting now at tcp:5037" >&2
+        if [ "$how" = fail ]; then
+            echo "* failed to start daemon" >&2
+            echo "error: cannot connect to daemon" >&2
+            exit 1
+        fi
+        echo "* daemon started successfully" >&2
+        echo "List of devices attached"
+        exit 0
+    fi
     /bin/cat '@FIXTURE@'
     if [ -e "$T/emulators" ]; then
         while read -r serial avd; do
@@ -137,6 +150,10 @@ case "$*" in
     printf '%s\r\nOK\r\n' "$avd"
     exit 0 ;;
 "emu kill")
+    if [ -e "$T/restart-on-kill" ] && read -r secs how < "$T/restart-on-kill"; then
+        echo "$(($(/bin/date +%s) + secs)) $how" > "$T/restart"
+        /bin/rm -f "$T/restart-on-kill"
+    fi
     if dying "$serial"; then
         :
     elif [ -e "$T/linger" ]; then
@@ -1494,7 +1511,7 @@ fn a_phone_listed_by_an_older_devicectl_is_taken() {
 #[test]
 fn an_android_serial_is_taken_while_xcrun_is_missing_or_broken() {
     let sandbox = Sandbox::new("android", 1, &[("job", 1)]);
-    sandbox.tools(None, Some(ADB));
+    sandbox.tools(None, Some(&format!("{ADB_STARTING}{ADB}")));
     let mut missing = sandbox.seat_on("missing", SERIAL, "job", "echo start missing >> trace");
     assert_eq!(missing.exit_code(), Some(0), "{}", missing.stderr());
 
@@ -2310,6 +2327,146 @@ fn a_simulator_still_shutting_down_past_the_deadline_stays_blocked_until_a_later
     ));
 }
 
+fn simctl_lists(sandbox: &Sandbox) -> usize {
+    sandbox
+        .lines("tools/calls")
+        .iter()
+        .filter(|call| call.starts_with("simctl list"))
+        .count()
+}
+
+fn stuck_shutting_down(sandbox: &Sandbox) -> String {
+    sandbox.write("tools/transit", &["3600"]);
+    let out = sandbox.cleaner(true).output().expect("run maitred clean");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(SIM) && stderr.contains("꺼지지 않았습니다"),
+        "{stderr}"
+    );
+    stderr
+}
+
+fn a_seat_without_a_device_starts_at_once(sandbox: &Sandbox) {
+    let lists = simctl_lists(sandbox);
+    let started = Instant::now();
+    let mut job = sandbox.seat("job", "job", "echo start job >> trace");
+    assert_eq!(job.exit_code(), Some(0), "{}", job.stderr());
+    let took = started.elapsed();
+    assert!(took < QUICK, "job took {took:?}:\n{}", job.stderr());
+    assert_eq!(sandbox.started(), ["job"]);
+    assert_eq!(
+        simctl_lists(sandbox),
+        lists,
+        "job read the stuck simulator:\n{}",
+        sandbox.read("tools/calls")
+    );
+}
+
+fn the_waiter_booted_it_only_once_off(sandbox: &Sandbox, next: &mut Seat) {
+    let calls = sandbox.lines("tools/calls");
+    let off = calls.iter().position(|call| *call == format!("off {SIM}"));
+    let booted = calls
+        .iter()
+        .rposition(|call| *call == format!("simctl boot {SIM}"));
+    assert!(
+        off.is_some_and(|off| booted.is_some_and(|booted| off < booted)),
+        "next booted the simulator before it was off:\n{}",
+        calls.join("\n")
+    );
+    sandbox.release("next");
+    assert_eq!(next.exit_code(), Some(0), "{}", next.stderr());
+    assert_eq!(sandbox.lines("tools/booted"), [SIM]);
+}
+
+#[test]
+fn a_simulator_stuck_shutting_down_delays_no_seat_that_does_not_want_it() {
+    let sandbox = simulators("sim-stuck-shutting");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    stuck_shutting_down(&sandbox);
+    a_seat_without_a_device_starts_at_once(&sandbox);
+
+    let script = format!("{}; {}", boot(SIM), held("next"));
+    let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
+    assert!(
+        within(SLOW, || reason(&next)
+            .is_some_and(|wait| wait.contains("끄는 중"))),
+        "{}",
+        next.stderr()
+    );
+    let lists = simctl_lists(&sandbox);
+    assert!(
+        never(|| simctl_lists(&sandbox) > lists),
+        "next read the simulator again within {REREAD:?}:\n{}",
+        sandbox.read("tools/calls")
+    );
+    sandbox.write("tools/shutting", &[&format!("{SIM} 0")]);
+    assert!(
+        within(REREAD + SLOW, || sandbox.started() == ["job", "next"]),
+        "{}",
+        next.stderr()
+    );
+    the_waiter_booted_it_only_once_off(&sandbox, &mut next);
+}
+
+#[test]
+fn a_given_up_simulator_stuck_shutting_down_blocks_only_its_own_waiters() {
+    let sandbox = simulators("sim-given-up-shutting");
+    borrow(&sandbox);
+    sandbox.set("idle = 0s");
+    sandbox.write("tools/stuck", &["1"]);
+    for _ in 0..2 {
+        let out = sandbox.cleaner(true).output().expect("run maitred clean");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+    }
+    fs::remove_file(sandbox.path("tools/stuck")).expect("remove the stuck flag");
+    let warning = stuck_shutting_down(&sandbox);
+    assert!(warning.contains("더는 관리하지 않습니다"), "{warning}");
+
+    let status = sandbox.status();
+    assert!(
+        status
+            .lines()
+            .any(|line| line.contains("꺼지는 중에서 멈춤")
+                && line.contains(&format!("xcrun simctl shutdown {SIM}"))),
+        "{status}"
+    );
+    let report = sandbox.report();
+    let devices = list(&report, "devices");
+    assert_eq!(devices.len(), 1, "{report}");
+    assert_eq!(
+        field(&devices[0], "closing").to_string(),
+        "true",
+        "{report}"
+    );
+    assert_eq!(
+        field(&devices[0], "managed").to_string(),
+        "true",
+        "{report}"
+    );
+    assert_eq!(uint(&devices[0], "tries"), 3, "{report}");
+
+    thread::sleep(REREAD + Duration::from_secs(1));
+    a_seat_without_a_device_starts_at_once(&sandbox);
+
+    let script = format!("{}; {}", boot(SIM), held("next"));
+    let mut next = sandbox.seat_on("next", SIM, "ios-sim", &script);
+    let taken = format!("끄는 중 (pid {})", next.pid());
+    assert!(
+        within(SLOW, || sandbox.status().contains(&taken)),
+        "{}",
+        sandbox.status()
+    );
+    sandbox.write("tools/shutting", &[&format!("{SIM} 0")]);
+    assert!(
+        within(SLOW, || sandbox.started() == ["job", "next"]),
+        "{}",
+        next.stderr()
+    );
+    the_waiter_booted_it_only_once_off(&sandbox, &mut next);
+}
+
 #[test]
 fn a_seat_waits_until_a_simulator_someone_is_shutting_down_is_off_before_claiming_it() {
     let sandbox = simulators("sim-claim-shutting");
@@ -2345,7 +2502,7 @@ fn a_seat_waits_until_a_simulator_someone_is_shutting_down_is_off_before_claimin
     );
 }
 
-fn an_emulator_lingering_after_emu_kill(name: &str, how: &str) {
+fn an_emulator_lingering_after_emu_kill(name: &str, how: &str, restart: Option<&str>) {
     let sandbox = Sandbox::new(name, 4, &[("android-emu", 2)]);
     sandbox.connected();
     sandbox.write("tools/avds", &[AVD]);
@@ -2353,6 +2510,9 @@ fn an_emulator_lingering_after_emu_kill(name: &str, how: &str) {
     assert_eq!(lend.exit_code(), Some(0), "{}", lend.stderr());
     sandbox.set("idle = 0s");
     sandbox.write("tools/linger", &[&format!("3 {how}")]);
+    if let Some(restart) = restart {
+        sandbox.write("tools/restart-on-kill", &[restart]);
+    }
     let mut sweep = Sweep(sandbox.cleaner(true).spawn().expect("run maitred clean"));
     assert!(
         within(SLOW, || !sandbox.shutdowns().is_empty()),
@@ -2397,17 +2557,27 @@ fn an_emulator_lingering_after_emu_kill(name: &str, how: &str) {
 
 #[test]
 fn an_emulator_still_listed_after_emu_kill_is_handed_over_only_once_gone() {
-    an_emulator_lingering_after_emu_kill("emu-linger", "device-console");
+    an_emulator_lingering_after_emu_kill("emu-linger", "device-console", None);
 }
 
 #[test]
 fn an_emulator_listed_offline_after_emu_kill_is_handed_over_only_once_gone() {
-    an_emulator_lingering_after_emu_kill("emu-offline", "offline");
+    an_emulator_lingering_after_emu_kill("emu-offline", "offline", None);
 }
 
 #[test]
 fn an_emulator_whose_console_closed_after_emu_kill_is_handed_over_only_once_gone() {
-    an_emulator_lingering_after_emu_kill("emu-silent", "offline-silent");
+    an_emulator_lingering_after_emu_kill("emu-silent", "offline-silent", None);
+}
+
+#[test]
+fn an_emulator_killed_while_the_adb_server_restarts_is_handed_over_only_once_gone() {
+    an_emulator_lingering_after_emu_kill("emu-restart", "device-console", Some("2 started"));
+}
+
+#[test]
+fn an_emulator_killed_while_adb_cannot_reach_its_server_is_handed_over_only_once_gone() {
+    an_emulator_lingering_after_emu_kill("emu-restart-fail", "device-console", Some("2 fail"));
 }
 
 #[test]
