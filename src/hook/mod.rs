@@ -254,12 +254,13 @@ impl Found {
 
 pub fn run() -> ExitCode {
     let mut input = String::new();
-    let reply = match io::stdin().read_to_string(&mut input) {
-        Ok(_) => match Json::parse(&input) {
-            Some(json @ Json::Object(_)) => verdict(&json),
-            _ => Some(Json::from(vec![("systemMessage", UNREAD.into())])),
-        },
-        Err(_) => Some(Json::from(vec![("systemMessage", UNREAD.into())])),
+    let parsed = io::stdin()
+        .read_to_string(&mut input)
+        .ok()
+        .and_then(|_| Json::parse(&input));
+    let reply = match parsed {
+        Some(json @ Json::Object(_)) => verdict(&json),
+        _ => Some(Json::from(vec![("systemMessage", UNREAD.into())])),
     };
     if let Some(reply) = reply {
         let _ = writeln!(io::stdout(), "{reply}");
