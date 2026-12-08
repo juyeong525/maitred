@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -474,6 +474,118 @@ fn a_missing_usual_apps_line_is_added_after_the_hand_written_lines() {
         sandbox.read("state/config"),
         "# 손으로 쓴 줄\nidle = 10m\nusual_apps = 9216M\n"
     );
+}
+
+fn age(path: &Path) -> SystemTime {
+    let past = days_ago(1);
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(past))
+        .expect("age the config");
+    past
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .expect("config mtime")
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path)
+        .expect("config mode")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[test]
+fn line_endings_and_the_final_newline_are_kept_as_written() {
+    let sandbox = Sandbox::new("endings");
+    let config = sandbox.path("state/config");
+    for hand in [
+        "# 예산\r\nheadroom = 1G\r\nusual_apps = 9216M\r\nidle = 45m\r\n",
+        "headroom = 1G\nusual_apps = 9216M",
+    ] {
+        sandbox.write("state/config", hand);
+        let past = age(&config);
+        let same = sandbox.report(&["--use", "ios-build"], &reads([9, 9, 9]));
+        assert!(
+            same.lines()
+                .any(|line| line.starts_with("config에 이미 있습니다: usual_apps = 9216M")),
+            "{same}"
+        );
+        assert_eq!(sandbox.read("state/config"), hand);
+        assert_eq!(modified(&config), past);
+
+        sandbox.report(&["--use", "ios-build"], &reads([10, 10, 10]));
+        assert_eq!(
+            sandbox.read("state/config"),
+            hand.replace("9216M", "10240M")
+        );
+    }
+
+    sandbox.write("state/config", "headroom = 1G\r\n");
+    sandbox.report(&["--use", "ios-build"], &reads([9, 9, 9]));
+    assert_eq!(
+        sandbox.read("state/config"),
+        "headroom = 1G\r\nusual_apps = 9216M\r\n"
+    );
+}
+
+#[test]
+fn a_symlinked_config_stays_a_symlink_and_its_target_changes() {
+    let sandbox = Sandbox::new("symlink");
+    sandbox.write("home/dotfiles/maitred.conf", "usual_apps = 6G\n");
+    std::os::unix::fs::symlink(
+        sandbox.path("home/dotfiles/maitred.conf"),
+        sandbox.path("state/config"),
+    )
+    .expect("link the config");
+    sandbox.report(&["--use", "ios-build"], &reads([9, 9, 9]));
+    assert!(
+        fs::symlink_metadata(sandbox.path("state/config"))
+            .expect("config link")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        sandbox.read("home/dotfiles/maitred.conf"),
+        "usual_apps = 9216M\n"
+    );
+    assert_eq!(
+        fs::read_dir(sandbox.path("home/dotfiles"))
+            .expect("dotfiles dir")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_private_config_keeps_its_mode() {
+    let sandbox = Sandbox::new("private");
+    let config = sandbox.path("state/config");
+    sandbox.write("state/config", "usual_apps = 6G\n");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    sandbox.report(&["--use", "ios-build"], &reads([9, 9, 9]));
+    assert_eq!(sandbox.read("state/config"), "usual_apps = 9216M\n");
+    assert_eq!(mode(&config), 0o600);
+}
+
+#[test]
+fn a_read_only_config_is_refused_and_left_alone() {
+    let sandbox = Sandbox::new("read-only");
+    let config = sandbox.path("state/config");
+    sandbox.write("state/config", "usual_apps = 6G\n");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o444)).expect("chmod 444");
+    let out = sandbox.setup(&["--use", "ios-build"], &reads([9, 9, 9]));
+    assert_eq!(out.status.code(), Some(1), "{}", text(out.stdout));
+    assert!(text(out.stderr).contains("쓰기 권한이 없어"));
+    assert_eq!(sandbox.read("state/config"), "usual_apps = 6G\n");
+    assert_eq!(mode(&config), 0o444);
+
+    sandbox.report(&["--use", "ios-build", "--dry-run"], &reads([9, 9, 9]));
 }
 
 #[test]
