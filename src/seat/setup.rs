@@ -249,7 +249,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
             size::human(total)
         ));
     }
-    if !priced.is_empty() && priced.iter().all(|&(_, cost, _)| cost > budget) {
+    if !over.is_empty() && over.len() == priced.len() {
         doubts.push(format!(
             "예산 {}에 고른 작업이 하나도 들어가지 않습니다.",
             size::human(budget)
