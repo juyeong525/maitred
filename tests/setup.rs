@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BIN: &str = env!("CARGO_BIN_EXE_maitred");
+const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const DAY: u64 = 86_400;
 const LIMIT: Duration = Duration::from_secs(5);
@@ -313,12 +314,17 @@ fn use_replaces_the_preselection_without_asking() {
 #[test]
 fn an_unknown_task_fails_before_measuring_or_writing() {
     let sandbox = Sandbox::new("unknown");
-    let out = sandbox.setup(&["--use", "ios-build,ios-buld"], &reads([8, 8, 8]));
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = text(out.stderr);
-    assert!(stderr.contains("모르는 작업 `ios-buld`"), "{stderr}");
-    assert!(!stderr.contains("읽습니다"), "{stderr}");
-    assert!(!sandbox.path("state/config").exists());
+    for args in [
+        &["--use", "ios-build,ios-buld"][..],
+        &["--measure", "ios-buld", "--", "/usr/bin/true"],
+    ] {
+        let out = sandbox.setup(args, &reads([8, 8, 8]));
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = text(out.stderr);
+        assert!(stderr.contains("모르는 작업 `ios-buld`"), "{stderr}");
+        assert!(!stderr.contains("읽습니다"), "{stderr}");
+        assert!(!sandbox.path("state/config").exists(), "{args:?}");
+    }
 }
 
 #[test]
@@ -507,4 +513,64 @@ fn setup_refuses_to_measure_while_a_seat_runs() {
         sandbox.read("state/config"),
         "idle = 10m\nusual_apps = 9216M\n"
     );
+}
+
+#[test]
+fn measure_runs_the_command_as_a_seat_and_records_its_peak() {
+    let sandbox = Sandbox::new("measure");
+    let report = sandbox.report(
+        &[
+            "--use",
+            "ios-build",
+            "--measure",
+            "ios-build",
+            "--",
+            "/bin/sh",
+            "-c",
+            "/bin/dd if=/dev/zero bs=64m count=1 2>/dev/null | /bin/sleep 0.5",
+        ],
+        &reads([9, 9, 9]),
+    );
+    let costs = sandbox.read("state/costs");
+    let keys: Vec<&str> = costs
+        .lines()
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+        .collect();
+    assert_eq!(
+        keys,
+        ["device", "project", "peak.ios-build", "peak_at.ios-build"],
+        "{costs}"
+    );
+    let value = |key: &str| {
+        costs
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key} = ")))
+            .unwrap_or_else(|| panic!("no {key}:\n{costs}"))
+    };
+    assert_eq!(value("device"), machine());
+    assert_eq!(value("project"), sandbox.project());
+    let peak: u64 = value("peak.ios-build").parse().expect("peak is a number");
+    assert!(peak >= 64 * MIB, "{peak}");
+    assert!(
+        line(&report, "  ios-build").starts_with("  ios-build       4.0G  기본값  혼자 동시 "),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_failed_measure_reports_and_exits_with_the_command_code() {
+    let sandbox = Sandbox::new("measure-fail");
+    let out = sandbox.setup(
+        &["--measure", "ios-build", "--", "/bin/sh", "-c", "exit 3"],
+        &reads([9, 9, 9]),
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", text(out.stderr));
+    let report = text(out.stdout);
+    assert!(
+        report
+            .lines()
+            .any(|line| line == "  [x] ios-build     설치 안 됨"),
+        "{report}"
+    );
+    assert_eq!(sandbox.read("state/config"), "usual_apps = 9216M\n");
 }

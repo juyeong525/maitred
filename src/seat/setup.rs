@@ -10,7 +10,7 @@ use super::config::{self, Config};
 use super::device::{self, Tools};
 use super::state::{Kind, StateDir};
 use super::status::short;
-use super::{ago, cost, machine, project, system_memory, unix_now, used};
+use super::{ago, cost, machine, project, system_memory, take_seat, unix_now, used};
 use crate::size;
 
 const SETUP: &str = "maitred setup:";
@@ -25,8 +25,14 @@ pub struct Args {
     #[arg(long = "use", value_name = "작업", value_delimiter = ',')]
     tasks: Option<Vec<String>>,
     /// config에 쓰지 않고 보고만 한다
-    #[arg(long)]
+    #[arg(long, conflicts_with = "measure")]
     dry_run: bool,
+    /// 이 작업의 비용을 `--` 뒤 명령으로 잰다. seat처럼 줄을 서고 비용표에 기록한다
+    #[arg(long, value_name = "작업", requires = "cmd")]
+    measure: Option<String>,
+    /// 비용을 잴 명령
+    #[arg(last = true, requires = "measure")]
+    cmd: Vec<String>,
 }
 
 struct Platform {
@@ -72,7 +78,7 @@ pub fn setup(args: Args) -> ExitCode {
 fn run(args: Args) -> Result<ExitCode, String> {
     let dir = StateDir::locate(SETUP)?;
     let mut config = Config::load(dir.config())?;
-    for task in args.tasks.iter().flatten() {
+    for task in args.tasks.iter().flatten().chain(&args.measure) {
         config.cost(task)?;
     }
     let tools = Tools::locate(&dir);
@@ -86,7 +92,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         .filter(|home| home.is_absolute());
     let found = detect(&tools, home.as_deref());
     let now = unix_now();
-    let chosen: Vec<String> = match &args.tasks {
+    let mut chosen: Vec<String> = match &args.tasks {
         Some(tasks) => tasks.clone(),
         None => found
             .iter()
@@ -94,6 +100,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
             .map(|found| found.task.to_owned())
             .collect(),
     };
+    if let Some(task) = &args.measure
+        && !chosen.contains(task)
+    {
+        chosen.push(task.clone());
+    }
 
     let usual = reads
         .iter()
@@ -117,6 +128,11 @@ fn run(args: Args) -> Result<ExitCode, String> {
     } else {
         dir.save_config(&updated)?;
         "config에 썼습니다"
+    };
+
+    let measured = match &args.measure {
+        Some(task) => Some(take_seat(task.clone(), None, &args.cmd)?),
+        None => None,
     };
 
     let total = system_memory()?.total;
@@ -214,7 +230,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
         usual / MIB,
         path.display()
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(measured.unwrap_or(ExitCode::SUCCESS))
 }
 
 fn usual_apps(dir: &StateDir) -> Result<Vec<Read>, String> {

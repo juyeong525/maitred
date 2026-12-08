@@ -26,6 +26,24 @@ fn help_lists_all_five_commands() {
 }
 
 #[test]
+fn setup_measure_and_its_command_need_each_other_and_exclude_dry_run() {
+    for args in [
+        &["setup", "--measure", "ios-build"][..],
+        &["setup", "--", "/usr/bin/true"],
+        &[
+            "setup",
+            "--dry-run",
+            "--measure",
+            "ios-build",
+            "--",
+            "/usr/bin/true",
+        ],
+    ] {
+        assert_eq!(maitred(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn seat_without_command_is_a_usage_error() {
     let out = maitred(&["seat", "ios-build"]);
     assert_eq!(out.status.code(), Some(2));
