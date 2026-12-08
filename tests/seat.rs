@@ -2986,6 +2986,7 @@ fn status_json_has_every_documented_field() {
                 ("pid", "number|null"),
                 ("memory", "number"),
                 ("managed", "bool"),
+                ("closing", "bool"),
                 ("idle", "number|null"),
             ],
         );
