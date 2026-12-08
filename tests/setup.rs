@@ -574,3 +574,23 @@ fn a_failed_measure_reports_and_exits_with_the_command_code() {
     );
     assert_eq!(sandbox.read("state/config"), "usual_apps = 9216M\n");
 }
+
+#[test]
+fn the_memory_override_is_ignored_in_the_default_state_dir() {
+    let sandbox = Sandbox::new("override");
+    let out = sandbox
+        .command(&["--dry-run", "--use", "ios-build"], &reads([1, 1, 1]))
+        .env_remove("MAITRED_STATE_DIR")
+        .env("PATH", sandbox.path("bin"))
+        .output()
+        .expect("failed to run maitred setup");
+    assert_eq!(out.status.code(), Some(0), "{}", text(out.stderr));
+    let report = text(out.stdout);
+    let usual = line(&report, "평소 앱 몫 ");
+    assert!(!usual.contains("1.0G, 1.0G, 1.0G"), "{usual}");
+    assert!(
+        !sandbox
+            .path("home/Library/Application Support/maitred")
+            .exists()
+    );
+}
