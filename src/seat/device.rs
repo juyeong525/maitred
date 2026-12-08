@@ -52,17 +52,19 @@ enum Platform {
     Android,
 }
 
-struct Connected {
+pub struct Connected {
     platform: Platform,
     id: String,
     alias: Option<String>,
     name: String,
 }
 
-struct Simulator {
+pub struct Simulator {
     udid: String,
-    available: bool,
+    pub available: bool,
     power: Power,
+    pub runtime: String,
+    pub last_used: Option<u64>,
 }
 
 impl Form {
@@ -100,7 +102,7 @@ impl Form {
 pub fn power(device: &Device, sent: Option<&str>, tools: &Tools) -> Result<Power, String> {
     match device.form {
         Form::Physical => Ok(Power::Off),
-        Form::Simulator => Ok(simulators(&tools.xcrun)?
+        Form::Simulator => Ok(simulators(tools)?
             .into_iter()
             .find(|sim| sim.udid == device.id)
             .map_or(Power::Off, |sim| sim.power)),
@@ -188,7 +190,7 @@ pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
     };
     let mut connected = Vec::new();
     let mut notes = Vec::new();
-    match ios(&tools.xcrun) {
+    match ios(tools) {
         Ok(phones) => {
             if let Some(phone) = phones.iter().find(|phone| phone.answers(requested)) {
                 return Ok(Device {
@@ -200,7 +202,7 @@ pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
         }
         Err(problem) => notes.push(note("iOS 기기", &problem)),
     }
-    match simulators(&tools.xcrun) {
+    match simulators(tools) {
         Ok(sims)
             if sims
                 .iter()
@@ -231,7 +233,7 @@ pub fn find(requested: &str, tools: &Tools) -> Result<Device, String> {
         }
         Err(problem) => notes.push(note("Android 기기", &problem)),
     }
-    match avds(&tools.emulator) {
+    match avds(tools) {
         Ok(avds) if avds.iter().any(|avd| avd == requested) => return Ok(found(Form::Emulator)),
         Ok(_) => {}
         Err(problem) => notes.push(note("Android 에뮬레이터", &problem)),
@@ -249,14 +251,7 @@ fn unknown(requested: &str, connected: &[Connected], notes: &[String]) -> String
         lines.push("연결된 실기기 없음".to_owned());
     } else {
         lines.push("연결된 실기기:".to_owned());
-        lines.extend(connected.iter().map(|device| {
-            format!(
-                "  {:<7}  {}  {}",
-                device.platform.as_str(),
-                device.id,
-                device.name
-            )
-        }));
+        lines.extend(connected.iter().map(Connected::line));
     }
     lines.extend(notes.iter().map(|note| format!("참고: {note}")));
     lines.push(
@@ -279,6 +274,38 @@ impl Connected {
     fn answers(&self, requested: &str) -> bool {
         self.id == requested || self.alias.as_deref() == Some(requested)
     }
+
+    pub fn line(&self) -> String {
+        format!(
+            "  {:<7}  {}  {}",
+            self.platform.as_str(),
+            self.id,
+            self.name
+        )
+    }
+}
+
+pub fn phones(tools: &Tools) -> Vec<Connected> {
+    let mut phones = ios(tools).unwrap_or_default();
+    if let Ok((text, _)) = attached(&tools.adb) {
+        phones.extend(listed(&text).filter_map(android_device));
+    }
+    phones
+}
+
+pub fn xcode(tools: &Tools) -> Result<String, String> {
+    let out = run(
+        "xcrun",
+        &tools.xcrun,
+        &["xcodebuild", "-version"].map(OsStr::new),
+        None,
+    )?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "xcodebuild -version 출력이 비었음".to_owned())
 }
 
 impl Tools {
@@ -314,13 +341,13 @@ impl Tools {
     }
 }
 
-fn ios(xcrun: &[PathBuf]) -> Result<Vec<Connected>, String> {
+fn ios(tools: &Tools) -> Result<Vec<Connected>, String> {
     let path = env::temp_dir().join(format!("maitred-devicectl-{}.json", process::id()));
     let mut args = ["devicectl", "list", "devices", "--quiet", "--json-output"]
         .map(OsStr::new)
         .to_vec();
     args.push(path.as_os_str());
-    let text = run("xcrun", xcrun, &args, None).map(|_| fs::read_to_string(&path).ok());
+    let text = run("xcrun", &tools.xcrun, &args, None).map(|_| fs::read_to_string(&path).ok());
     let _ = fs::remove_file(&path);
     let json = text?.as_deref().and_then(Json::parse);
     let entries = json
@@ -364,10 +391,10 @@ fn text<'a>(json: &'a Json, path: &[&str]) -> Option<&'a str> {
         .as_str()
 }
 
-fn simulators(xcrun: &[PathBuf]) -> Result<Vec<Simulator>, String> {
+pub fn simulators(tools: &Tools) -> Result<Vec<Simulator>, String> {
     let out = run(
         "xcrun",
-        xcrun,
+        &tools.xcrun,
         &["simctl", "list", "devices", "--json"].map(OsStr::new),
         None,
     )?;
@@ -379,15 +406,19 @@ fn simulators(xcrun: &[PathBuf]) -> Result<Vec<Simulator>, String> {
     };
     Ok(runtimes
         .iter()
-        .filter_map(|(_, list)| list.as_array())
-        .flatten()
-        .filter_map(simulator)
+        .filter_map(|(runtime, list)| Some((runtime, list.as_array()?)))
+        .flat_map(|(runtime, list)| list.iter().filter_map(|entry| simulator(runtime, entry)))
         .collect())
 }
 
-fn simulator(entry: &Json) -> Option<Simulator> {
+fn simulator(runtime: &str, entry: &Json) -> Option<Simulator> {
     Some(Simulator {
         udid: text(entry, &["udid"])?.to_owned(),
+        runtime: runtime
+            .strip_prefix("com.apple.CoreSimulator.SimRuntime.")
+            .unwrap_or(runtime)
+            .to_owned(),
+        last_used: text(entry, &["lastUsedAt"]).and_then(unix_time),
         available: matches!(entry.get("isAvailable"), Some(Json::Scalar(flag)) if flag == "true"),
         power: match text(entry, &["state"])? {
             "Booted" => Power::On,
@@ -395,6 +426,26 @@ fn simulator(entry: &Json) -> Option<Simulator> {
             _ => Power::Changing,
         },
     })
+}
+
+fn unix_time(iso: &str) -> Option<u64> {
+    let (date, time) = iso.strip_suffix('Z')?.split_once('T')?;
+    let number = |part: Option<&str>| part?.parse::<i64>().ok();
+    let mut date = date.splitn(3, '-');
+    let (year, month, day) = (
+        number(date.next())?,
+        number(date.next())?,
+        number(date.next())?,
+    );
+    let mut time = time.splitn(3, ':');
+    let (hour, minute) = (number(time.next())?, number(time.next())?);
+    let second = number(time.next()?.split('.').next())?;
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).ok()
 }
 
 fn attached(adb: &[PathBuf]) -> Result<(String, bool), String> {
@@ -450,8 +501,13 @@ fn avd_name(adb: &[PathBuf], serial: &str) -> Option<String> {
     text.lines().next().and_then(avd).map(str::to_owned)
 }
 
-fn avds(emulator: &[PathBuf]) -> Result<Vec<String>, String> {
-    let out = run("emulator", emulator, &["-list-avds"].map(OsStr::new), None)?;
+pub fn avds(tools: &Tools) -> Result<Vec<String>, String> {
+    let out = run(
+        "emulator",
+        &tools.emulator,
+        &["-list-avds"].map(OsStr::new),
+        None,
+    )?;
     let text = String::from_utf8(out.stdout).map_err(|_| "emulator 출력을 읽지 못함")?;
     Ok(text.lines().filter_map(avd).map(str::to_owned).collect())
 }
@@ -544,7 +600,7 @@ fn output(program: &Path, args: &[&OsStr], gate: Option<Gate>) -> io::Result<Opt
     }
 }
 
-fn installed(program: &Path) -> bool {
+pub fn installed(program: &Path) -> bool {
     if program.components().nth(1).is_some() {
         return program.is_file();
     }

@@ -43,7 +43,7 @@ enum Command {
     #[command(hide = true)]
     Measure(measure::Args),
     /// 맥 탐지·측정·예산 결정
-    Setup,
+    Setup(seat::SetupArgs),
     /// 캐시 정리, 빌린 자원 반납
     Clean(clean::Args),
 }
@@ -54,12 +54,7 @@ fn main() -> ExitCode {
         Command::Queue => seat::queue(),
         Command::Status { json } => seat::status(json),
         Command::Measure(args) => measure::run(args),
-        Command::Setup => not_implemented("setup"),
+        Command::Setup(args) => seat::setup(args),
         Command::Clean(args) => clean::run(args),
     }
-}
-
-fn not_implemented(name: &str) -> ExitCode {
-    eprintln!("maitred {name}: 아직 구현되지 않았습니다");
-    ExitCode::FAILURE
 }

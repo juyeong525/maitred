@@ -26,14 +26,21 @@ fn help_lists_all_five_commands() {
 }
 
 #[test]
-fn setup_reports_it_is_unimplemented_and_fails() {
-    let out = maitred(&["setup"]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = text(out.stderr);
-    assert!(
-        stderr.contains("maitred setup: 아직 구현되지 않았습니다"),
-        "{stderr}"
-    );
+fn setup_measure_and_its_command_need_each_other_and_exclude_dry_run() {
+    for args in [
+        &["setup", "--measure", "ios-build"][..],
+        &["setup", "--", "/usr/bin/true"],
+        &[
+            "setup",
+            "--dry-run",
+            "--measure",
+            "ios-build",
+            "--",
+            "/usr/bin/true",
+        ],
+    ] {
+        assert_eq!(maitred(args).status.code(), Some(2), "{args:?}");
+    }
 }
 
 #[test]

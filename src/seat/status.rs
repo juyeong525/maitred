@@ -469,7 +469,7 @@ fn device(seat: &Seat) -> String {
         .unwrap_or_default()
 }
 
-fn short(project: &str) -> &str {
+pub(super) fn short(project: &str) -> &str {
     let path = Path::new(project);
     let path = if path.ends_with(".git") {
         path.parent().unwrap_or(path)
