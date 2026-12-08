@@ -163,16 +163,15 @@ fn xcodebuild(args: &[&str]) -> Gate {
     if args.iter().any(|arg| LOOKUPS.contains(arg)) {
         return Gate::Pass;
     }
-    let destination = args
-        .iter()
-        .position(|arg| *arg == "-destination")
-        .and_then(|at| args.get(at + 1));
-    Gate::Seat(destination.and_then(|value| {
-        value
-            .split(',')
-            .find_map(|pair| pair.trim().strip_prefix("id="))
-            .map(str::to_owned)
-    }))
+    let id = args
+        .windows(2)
+        .filter(|pair| pair[0] == "-destination")
+        .find_map(|pair| {
+            pair[1]
+                .split(',')
+                .find_map(|pair| pair.trim().strip_prefix("id="))
+        });
+    Gate::Seat(id.map(str::to_owned))
 }
 
 fn tuist(args: &[&str]) -> Gate {
@@ -229,6 +228,9 @@ fn emulator(args: &[&str]) -> Gate {
 fn simctl(args: &[&str]) -> Gate {
     match args {
         ["boot", device, ..] => Gate::Seat(Some((*device).to_owned())),
+        ["bootstatus", device, rest @ ..] if rest.contains(&"-b") => {
+            Gate::Seat(Some((*device).to_owned()))
+        }
         _ => Gate::Pass,
     }
 }
@@ -241,12 +243,8 @@ struct Found {
 
 impl Found {
     fn seat(&self) -> String {
-        match &self.device {
-            Some(device) => format!(
-                "maitred seat --device {} {} -- ",
-                shell_quote(device),
-                self.task
-            ),
+        match self.device.as_deref().and_then(device_word) {
+            Some(device) => format!("maitred seat --device {device} {} -- ", self.task),
             None => format!("maitred seat {} -- ", self.task),
         }
     }
@@ -420,7 +418,7 @@ fn shell(args: &[Word]) -> Option<Found> {
         }
     }
     if !command {
-        return None;
+        return program(args.get(at..)?);
     }
     simple_commands(&args.get(at)?.text)
         .iter()
@@ -444,14 +442,20 @@ fn is_assignment(text: &str) -> bool {
     })
 }
 
-fn shell_quote(text: &str) -> String {
+fn device_word(text: &str) -> Option<String> {
+    if text.contains("$(") || text.contains('`') {
+        return None;
+    }
+    if text.contains('$') {
+        return (!text.contains(['"', '\\'])).then(|| format!("\"{text}\""));
+    }
     let plain = !text.is_empty()
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._:@%+=,/-".contains(c));
-    if plain {
+    Some(if plain {
         text.to_owned()
     } else {
         format!("'{}'", text.replace('\'', r"'\''"))
-    }
+    })
 }
