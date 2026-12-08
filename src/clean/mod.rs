@@ -99,13 +99,18 @@ pub fn run(args: Args) -> ExitCode {
     worktree::scan(&args.root, &mut findings);
     shared::scan(&home, &args.cap, &mut findings);
     report(&findings);
-    if args.delete {
+    let disk = if args.delete {
         delete(&findings.targets)
     } else {
         if !findings.targets.is_empty() {
             println!("지우려면 --delete");
         }
         ExitCode::SUCCESS
+    };
+    if seat::devices(args.delete) {
+        disk
+    } else {
+        ExitCode::FAILURE
     }
 }
 

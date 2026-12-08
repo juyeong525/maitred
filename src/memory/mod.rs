@@ -264,6 +264,10 @@ impl Running {
     }
 }
 
+pub fn kill_group(group: u32) {
+    darwin::kill_group(group);
+}
+
 pub fn self_cpu_time() -> Duration {
     darwin::self_cpu_time()
 }
