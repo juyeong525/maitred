@@ -1,0 +1,13 @@
+{
+  "name": "maitred",
+  "version": "0.1.0",
+  "description": "맨 xcodebuild, tuist, gradlew, emulator, simctl boot를 막고 maitred seat로 다시 실행할 명령을 알려 주는 PreToolUse 훅과, maitred setup을 부르는 /setup 스킬. maitred CLI가 PATH에 있어야 한다",
+  "author": {
+    "name": "juyeong525",
+    "url": "https://github.com/juyeong525"
+  },
+  "homepage": "https://github.com/juyeong525/maitred/blob/main/docs/hook.md",
+  "repository": "https://github.com/juyeong525/maitred",
+  "license": "MIT",
+  "keywords": ["build-queue", "memory", "xcodebuild", "gradle", "simulator", "emulator", "hooks"]
+}
