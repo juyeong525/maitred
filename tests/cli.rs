@@ -26,17 +26,6 @@ fn help_lists_all_five_commands() {
 }
 
 #[test]
-fn setup_reports_it_is_unimplemented_and_fails() {
-    let out = maitred(&["setup"]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = text(out.stderr);
-    assert!(
-        stderr.contains("maitred setup: 아직 구현되지 않았습니다"),
-        "{stderr}"
-    );
-}
-
-#[test]
 fn seat_without_command_is_a_usage_error() {
     let out = maitred(&["seat", "ios-build"]);
     assert_eq!(out.status.code(), Some(2));

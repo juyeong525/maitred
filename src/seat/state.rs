@@ -348,6 +348,11 @@ impl StateDir {
         self.root.join("config")
     }
 
+    pub fn save_config(&self, text: &str) -> Result<(), String> {
+        fs::create_dir_all(&self.root).map_err(context(&self.root))?;
+        write(&self.root, "config", text)
+    }
+
     fn costs(&self) -> PathBuf {
         self.root.join("costs")
     }

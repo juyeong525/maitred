@@ -2,6 +2,7 @@ mod borrow;
 mod config;
 mod costs;
 mod device;
+mod setup;
 mod state;
 mod status;
 
@@ -24,6 +25,7 @@ pub use borrow::devices;
 use config::Config;
 use costs::Costs;
 use device::Tools;
+pub use setup::{Args as SetupArgs, setup};
 use state::{Bundle, Daemon, Held, Kind, Locked, Records, Seat, State, StateDir};
 pub use status::{queue, status};
 

@@ -96,6 +96,33 @@ impl Config {
     }
 }
 
+pub fn with_usual_apps(text: &str, bytes: u64) -> String {
+    let setting = format!("usual_apps = {}M", bytes.div_ceil(1 << 20));
+    let mut found = false;
+    let mut lines: Vec<&str> = text
+        .lines()
+        .map(|line| match key(line) {
+            Some("usual_apps") => {
+                found = true;
+                setting.as_str()
+            }
+            _ => line,
+        })
+        .collect();
+    if !found {
+        lines.push(&setting);
+    }
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+fn key(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    line.split_once('=').map(|(key, _)| key.trim())
+}
+
 fn seconds(value: &str) -> Option<u64> {
     [("s", 1), ("m", 60), ("h", 3600)]
         .into_iter()
