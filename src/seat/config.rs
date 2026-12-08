@@ -99,20 +99,26 @@ impl Config {
 pub fn with_usual_apps(text: &str, bytes: u64) -> String {
     let setting = format!("usual_apps = {}M", bytes.div_ceil(1 << 20));
     let mut found = false;
-    let mut lines: Vec<&str> = text
-        .lines()
-        .map(|line| match key(line) {
-            Some("usual_apps") => {
-                found = true;
-                setting.as_str()
-            }
-            _ => line,
-        })
-        .collect();
-    if !found {
-        lines.push(&setting);
+    let mut updated = String::with_capacity(text.len() + setting.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if key(body) == Some("usual_apps") {
+            found = true;
+            updated.push_str(&setting);
+            updated.push_str(&line[body.len()..]);
+        } else {
+            updated.push_str(line);
+        }
     }
-    lines.iter().map(|line| format!("{line}\n")).collect()
+    if !found {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push_str(newline);
+        }
+        updated.push_str(&setting);
+        updated.push_str(newline);
+    }
+    updated
 }
 
 fn key(line: &str) -> Option<&str> {
