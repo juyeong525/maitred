@@ -9,6 +9,7 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 - `status`가 보여 주는 것과 `--json` 형식: [docs/status.md](docs/status.md)
 - 시뮬레이터와 에뮬레이터를 빌려 주고 끄는 규칙: [docs/borrow.md](docs/borrow.md)
 - `setup`이 쓸 작업을 고르고 예산을 정하는 방법: [docs/setup.md](docs/setup.md)
+- Claude Code 훅이 맨 빌드 명령을 막는 규칙과 설치: [docs/hook.md](docs/hook.md)
 
 ## 명령
 
@@ -19,6 +20,16 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 | `maitred status [--json]` | 예산, 앉은 작업, 대기 작업, 남은 데몬, 켜 둔 시뮬레이터와 에뮬레이터, 작업 비용을 보여 준다. `--json`은 에이전트용이다 |
 | `maitred clean` | 해제된 워크트리의 캐시와 유휴 기준 시간이 지난 시뮬레이터·에뮬레이터를 미리 보고, `--delete`로 지우고 끈다. `--costs`는 기록된 작업 비용을 다룬다 |
 | `maitred setup [--use <작업,...>] [--dry-run] [--measure <작업> -- <명령>]` | 맥마다 한 번 돌린다. 깔린 것과 최근 30일 안에 쓴 것으로 작업을 고르고, 평소 앱 몫을 3번 재서 예산을 정하고, 동시에 들어가는 작업 수를 보고한다. config에는 `usual_apps`만 쓴다 |
+
+## Claude Code 플러그인
+
+플러그인은 에이전트가 Bash 도구로 맨 `xcodebuild`, `tuist`, `gradlew`, `emulator`, `simctl boot`를 실행하려 하면 막고, `maitred seat`로 감싼 명령을 알려 준다. `/maitred:setup` 스킬은 `maitred setup`을 `--dry-run`으로 먼저 보여 준 뒤 config에 쓴다. maitred CLI가 PATH에 있어야 한다.
+
+```sh
+claude plugin install maitred --marketplace juyeong525/maitred
+```
+
+판정 규칙, 막는 명령과 작업의 표, maitred가 없을 때의 동작은 [docs/hook.md](docs/hook.md)에 있다.
 
 ## 개발
 
