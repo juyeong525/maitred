@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "maitred",
+  "description": "maitred CLI를 Claude Code에 잇는 플러그인",
+  "owner": {
+    "name": "juyeong525",
+    "url": "https://github.com/juyeong525"
+  },
+  "plugins": [
+    {
+      "name": "maitred",
+      "source": "./plugin",
+      "description": "맨 xcodebuild, tuist, gradlew, emulator, simctl boot를 막고 maitred seat로 다시 실행할 명령을 알려 주는 PreToolUse 훅과 /setup 스킬",
+      "category": "development"
+    }
+  ]
+}

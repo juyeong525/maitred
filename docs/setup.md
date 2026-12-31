@@ -12,7 +12,7 @@ maitred setup --dry-run                         # config에 쓰지 않고 숫자
 maitred setup --measure ios-build -- xcodebuild -scheme App build
 ```
 
-Claude Code의 `/setup` 스킬(#10)은 이 명령을 부르기만 한다. 재는 일은 모두 CLI가 한다.
+Claude Code 플러그인의 `/maitred:setup` 스킬([훅](hook.md#maitredsetup-스킬))은 이 명령을 부르기만 한다. 재는 일은 모두 CLI가 한다.
 
 ## 빌드와 에이전트가 쉴 때 돌린다
 

@@ -1,6 +1,7 @@
 mod clean;
 mod exit;
 mod git;
+mod hook;
 mod json;
 mod measure;
 mod memory;
@@ -46,6 +47,9 @@ enum Command {
     Setup(seat::SetupArgs),
     /// 캐시 정리, 빌린 자원 반납
     Clean(clean::Args),
+    /// Claude Code PreToolUse 훅: 맨 빌드·기기 명령을 막고 seat 명령을 알림
+    #[command(hide = true)]
+    Hook,
 }
 
 fn main() -> ExitCode {
@@ -56,5 +60,6 @@ fn main() -> ExitCode {
         Command::Measure(args) => measure::run(args),
         Command::Setup(args) => seat::setup(args),
         Command::Clean(args) => clean::run(args),
+        Command::Hook => hook::run(),
     }
 }

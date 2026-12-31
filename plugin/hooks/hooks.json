@@ -1,0 +1,17 @@
+{
+  "description": "Bash 도구로 맨 xcodebuild, tuist, gradlew, emulator, simctl boot를 실행하려 하면 막고, maitred seat로 감싼 명령을 알려 준다. maitred가 없거나 실패하면 막지 않고 경고만 낸다",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/pre-tool-use.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
