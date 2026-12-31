@@ -137,11 +137,11 @@ ID는 iOS의 UDID나 Android의 adb 시리얼이다. iOS는 devicectl의 CoreDev
 
 ## 설정
 
-#7 setup이 예산을 재기 전까지 예산과 작업 기본 비용은 설정 파일에서 읽는다. 기본값은 코드가 아니라 [`src/seat/defaults.conf`](../src/seat/defaults.conf)에 있고, 이 파일이 바이너리에 그대로 들어간다. 상태 폴더에 `config`가 있으면 그 줄이 기본값을 덮는다. 두 파일 모두 한 줄에 `키 = 값` 하나를 쓰고, `#`으로 시작하는 줄은 무시한다. 크기의 K, M, G는 2¹⁰, 2²⁰, 2³⁰바이트다.
+예산과 작업 기본 비용은 설정 파일에서 읽는다. `maitred setup`은 이 중 `usual_apps`를 재서 config에 쓴다([setup](setup.md)). 기본값은 코드가 아니라 [`src/seat/defaults.conf`](../src/seat/defaults.conf)에 있고, 이 파일이 바이너리에 그대로 들어간다. 상태 폴더에 `config`가 있으면 그 줄이 기본값을 덮는다. 두 파일 모두 한 줄에 `키 = 값` 하나를 쓰고, `#`으로 시작하는 줄은 무시한다. 크기의 K, M, G는 2¹⁰, 2²⁰, 2³⁰바이트다.
 
 | 키 | 기본값 | 근거 |
 | --- | --- | --- |
-| `usual_apps` | `8G` | **(가정)** #7이 setup 때 잰다 |
+| `usual_apps` | `8G` | `maitred setup`이 잰다. 기본값은 setup을 돌리기 전에 쓰는 **(가정)** 이다 |
 | `headroom` | `2G` | **(가정)** |
 | `cost.ios-build` | `4G` | #2 실측 3.1~3.9GB를 올림 |
 | `cost.gradle-build` | `10G` | #2 실측 새 데몬 9.2~9.5GB를 올림 |
@@ -204,7 +204,7 @@ maitred clean --costs --delete  # 그 기록을 지워 기본값으로 되돌린
 
 ## 테스트용 환경 변수
 
-`MAITRED_PRESSURE`(`normal`, `warning`, `critical`)는 압력 값을 덮어쓴다. `MAITRED_DEVICE_TOOLS`는 기기를 찾고 켜졌는지 보고 끌 때 그 폴더의 `xcrun`, `adb`, `emulator`만 쓰게 한다. 테스트는 이 폴더에 가짜 도구를 두어 기기 목록을 꾸미고, 도구가 없는 경우를 만들고, 기기를 켜고 끈 호출을 기록한다. 둘 다 테스트용이라 `MAITRED_STATE_DIR`이 있을 때만 따른다. 상태 폴더를 바꾸면 이미 다른 줄이므로 이 변수들로 새 우회가 생기지 않는다.
+`MAITRED_PRESSURE`(`normal`, `warning`, `critical`)는 압력 값을 덮어쓴다. `MAITRED_DEVICE_TOOLS`는 기기를 찾고 켜졌는지 보고 끌 때 그 폴더의 `xcrun`, `adb`, `emulator`만 쓰게 한다. 테스트는 이 폴더에 가짜 도구를 두어 기기 목록을 꾸미고, 도구가 없는 경우를 만들고, 기기를 켜고 끈 호출을 기록한다. `MAITRED_USED_MEMORY`는 setup이 읽는 사용 중 메모리 세 번을 덮어쓴다([setup](setup.md#테스트용-환경-변수)). 모두 테스트용이라 `MAITRED_STATE_DIR`이 있을 때만 따른다. 상태 폴더를 바꾸면 이미 다른 줄이므로 이 변수들로 새 우회가 생기지 않는다.
 
 ## 형식 검증
 

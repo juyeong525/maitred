@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -346,6 +347,34 @@ impl StateDir {
 
     pub fn config(&self) -> PathBuf {
         self.root.join("config")
+    }
+
+    pub fn save_config(&self, text: &str) -> Result<(), String> {
+        fs::create_dir_all(&self.root).map_err(context(&self.root))?;
+        let link = self.config();
+        let path = match fs::canonicalize(&link) {
+            Ok(path) => path,
+            Err(err) if err.kind() == ErrorKind::NotFound => link,
+            Err(err) => return Err(context(&link)(err)),
+        };
+        let permissions = match fs::metadata(&path) {
+            Ok(meta) if meta.permissions().readonly() => {
+                return Err(format!(
+                    "{}: 쓰기 권한이 없어 config를 바꾸지 않았습니다. 권한을 주고 다시 실행하거나 --dry-run으로 숫자만 보세요",
+                    path.display()
+                ));
+            }
+            Ok(meta) => Some(meta.permissions()),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(context(&path)(err)),
+        };
+        let mut name = OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        let temp = path.with_file_name(name);
+        fs::write(&temp, text)
+            .and_then(|()| permissions.map_or(Ok(()), |mode| fs::set_permissions(&temp, mode)))
+            .and_then(|()| fs::rename(&temp, &path))
+            .map_err(context(&path))
     }
 
     fn costs(&self) -> PathBuf {

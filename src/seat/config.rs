@@ -96,6 +96,39 @@ impl Config {
     }
 }
 
+pub fn with_usual_apps(text: &str, bytes: u64) -> String {
+    let setting = format!("usual_apps = {}M", bytes.div_ceil(1 << 20));
+    let mut found = false;
+    let mut updated = String::with_capacity(text.len() + setting.len());
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if key(body) == Some("usual_apps") {
+            found = true;
+            updated.push_str(&setting);
+            updated.push_str(&line[body.len()..]);
+        } else {
+            updated.push_str(line);
+        }
+    }
+    if !found {
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if !updated.is_empty() && !updated.ends_with('\n') {
+            updated.push_str(newline);
+        }
+        updated.push_str(&setting);
+        updated.push_str(newline);
+    }
+    updated
+}
+
+fn key(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.starts_with('#') {
+        return None;
+    }
+    line.split_once('=').map(|(key, _)| key.trim())
+}
+
 fn seconds(value: &str) -> Option<u64> {
     [("s", 1), ("m", 60), ("h", 3600)]
         .into_iter()
