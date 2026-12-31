@@ -11,6 +11,7 @@ pub struct Config {
     path: PathBuf,
     pub usual_apps: u64,
     pub headroom: u64,
+    pub idle: u64,
     costs: BTreeMap<String, u64>,
 }
 
@@ -25,6 +26,7 @@ impl Config {
             path: PathBuf::new(),
             usual_apps: 0,
             headroom: 0,
+            idle: 0,
             costs: BTreeMap::new(),
         };
         config.read(DEFAULTS, Path::new("defaults.conf"))?;
@@ -53,6 +55,10 @@ impl Config {
         match key {
             "usual_apps" => self.usual_apps = bytes()?,
             "headroom" => self.headroom = bytes()?,
+            "idle" => {
+                self.idle = seconds(value)
+                    .ok_or_else(|| format!("잘못된 시간 `{value}` (예: 90s, 30m, 2h)"))?;
+            }
             _ => {
                 let task = key
                     .strip_prefix("cost.")
@@ -88,4 +94,16 @@ impl Config {
             )
         })
     }
+}
+
+fn seconds(value: &str) -> Option<u64> {
+    [("s", 1), ("m", 60), ("h", 3600)]
+        .into_iter()
+        .find_map(|(unit, scale)| {
+            value
+                .strip_suffix(unit)?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(scale)
+        })
 }

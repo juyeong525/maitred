@@ -7,15 +7,16 @@ Seats your builds when your Mac has room — a local, memory-aware queue for par
 - 메모리 숫자 실측 보고서: [docs/memory-measurement.md](docs/memory-measurement.md)
 - `seat`가 자리를 정하는 방법과 설정: [docs/seat.md](docs/seat.md)
 - `status`가 보여 주는 것과 `--json` 형식: [docs/status.md](docs/status.md)
+- 시뮬레이터와 에뮬레이터를 빌려 주고 끄는 규칙: [docs/borrow.md](docs/borrow.md)
 
 ## 명령
 
 | 명령 | 하는 일 |
 | --- | --- |
-| `maitred seat [--device <ID>] <작업> -- <명령>` | 자리가 나면 명령을 실행하고, 없으면 기다린다 |
+| `maitred seat [--device <ID>] <작업> -- <명령>` | 자리가 나면 명령을 실행하고, 없으면 기다린다. `--device`는 실기기, 시뮬레이터(UDID), 에뮬레이터(AVD 이름) 하나를 잡는다. maitred가 켠 시뮬레이터와 에뮬레이터는 빌드가 끝나거나 유휴 30분이 지나면 끈다 |
 | `maitred queue` | 기다리는 작업과 기다리는 이유를 줄 순서대로 보여 준다 |
-| `maitred status [--json]` | 예산, 앉은 작업, 대기 작업, 남은 데몬, 작업 비용을 보여 준다. `--json`은 에이전트용이다 |
-| `maitred clean` | 해제된 워크트리의 캐시를 미리 보고, `--delete`로 지운다. `--costs`는 기록된 작업 비용을 다룬다 |
+| `maitred status [--json]` | 예산, 앉은 작업, 대기 작업, 남은 데몬, 켜 둔 시뮬레이터와 에뮬레이터, 작업 비용을 보여 준다. `--json`은 에이전트용이다 |
+| `maitred clean` | 해제된 워크트리의 캐시와 유휴 기준 시간이 지난 시뮬레이터·에뮬레이터를 미리 보고, `--delete`로 지우고 끈다. `--costs`는 기록된 작업 비용을 다룬다 |
 | `maitred setup` | 아직 구현되지 않았다(#7) |
 
 ## 개발
