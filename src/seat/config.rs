@@ -9,8 +9,8 @@ const DEFAULTS: &str = include_str!("defaults.conf");
 
 pub struct Config {
     path: PathBuf,
-    usual_apps: u64,
-    headroom: u64,
+    pub usual_apps: u64,
+    pub headroom: u64,
     costs: BTreeMap<String, u64>,
 }
 
@@ -72,6 +72,10 @@ impl Config {
         total
             .saturating_sub(self.usual_apps)
             .saturating_sub(self.headroom)
+    }
+
+    pub fn tasks(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.costs.iter().map(|(task, &cost)| (task.as_str(), cost))
     }
 
     pub fn cost(&self, task: &str) -> Result<u64, String> {

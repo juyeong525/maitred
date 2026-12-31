@@ -26,17 +26,14 @@ fn help_lists_all_five_commands() {
 }
 
 #[test]
-fn unimplemented_commands_report_it_and_fail() {
-    let cases: [(&str, &[&str]); 2] = [("status", &["status"]), ("setup", &["setup"])];
-    for (name, args) in cases {
-        let out = maitred(args);
-        assert_eq!(out.status.code(), Some(1), "exit code of `{name}`");
-        let stderr = text(out.stderr);
-        assert!(
-            stderr.contains(&format!("maitred {name}: 아직 구현되지 않았습니다")),
-            "stderr of `{name}`: {stderr}"
-        );
-    }
+fn setup_reports_it_is_unimplemented_and_fails() {
+    let out = maitred(&["setup"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(out.stderr);
+    assert!(
+        stderr.contains("maitred setup: 아직 구현되지 않았습니다"),
+        "{stderr}"
+    );
 }
 
 #[test]
