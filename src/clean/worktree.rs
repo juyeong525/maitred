@@ -1,12 +1,10 @@
-use std::env;
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use super::{Findings, Reason, Skip, volume_mounted};
+use crate::git;
 
 const CACHES: [(&str, &[&str]); 5] = [
     ("node_modules", &["package.json"]),
@@ -93,7 +91,7 @@ fn subdirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 pub fn checkout(dir: &Path) -> Checkout {
-    match git(dir, &["rev-parse", "--show-toplevel"]) {
+    match git::run(dir, &["rev-parse", "--show-toplevel"]) {
         Ok(out) if out.status.success() => Checkout::Live,
         Ok(_) => outside_any_checkout(dir),
         Err(_) => Checkout::Unknown,
@@ -128,14 +126,4 @@ fn gitdir_missing(worktree: &Path) -> bool {
         Err(err) if err.kind() == ErrorKind::NotFound => volume_mounted(&gitdir),
         _ => false,
     }
-}
-
-fn git(dir: &Path, args: &[&str]) -> io::Result<Output> {
-    let mut command = Command::new("git");
-    for (key, _) in env::vars_os() {
-        if key.as_bytes().starts_with(b"GIT_") {
-            command.env_remove(key);
-        }
-    }
-    command.arg("-C").arg(dir).args(args).output()
 }

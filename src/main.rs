@@ -1,5 +1,6 @@
 mod clean;
 mod exit;
+mod git;
 mod measure;
 mod memory;
 mod seat;

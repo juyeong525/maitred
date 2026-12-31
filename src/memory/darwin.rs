@@ -30,6 +30,10 @@ pub(super) fn system_memory() -> io::Result<SystemMemory> {
     })
 }
 
+pub(super) fn cores() -> io::Result<c_int> {
+    sysctl(c"hw.ncpu")
+}
+
 fn pressure(level: c_int) -> io::Result<Pressure> {
     match level {
         1 => Ok(Pressure::Normal),

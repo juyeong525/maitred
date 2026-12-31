@@ -11,6 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::seat;
 use crate::size;
 
 #[derive(clap::Args)]
@@ -24,6 +25,9 @@ pub struct Args {
     /// 공유 캐시 크기 상한. 넘으면 표시만 하고 지우지 않는다. 예: gradle=10G (여러 번 지정 가능)
     #[arg(long, value_name = "NAME=SIZE", value_parser = shared::parse_cap)]
     cap: Vec<shared::Cap>,
+    /// 이 맥과 현재 폴더의 프로젝트에 기록된 작업 비용을 본다. --delete면 지워서 기본값으로 되돌린다
+    #[arg(long, conflicts_with_all = ["root", "cap"])]
+    costs: bool,
 }
 
 fn existing_dir(arg: &str) -> Result<PathBuf, String> {
@@ -80,6 +84,9 @@ impl Findings {
 }
 
 pub fn run(args: Args) -> ExitCode {
+    if args.costs {
+        return seat::costs(args.delete);
+    }
     let Some(home) = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())

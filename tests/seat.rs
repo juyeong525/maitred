@@ -1,12 +1,15 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BIN: &str = env!("CARGO_BIN_EXE_maitred");
+const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+const DD: &str = "/bin/dd if=/dev/zero bs=64m count=1 2>/dev/null";
 const LIMIT: Duration = Duration::from_secs(5);
 const THREE_POLLS: Duration = Duration::from_millis(600);
 const TICK: Duration = Duration::from_millis(20);
@@ -39,16 +42,56 @@ fn kill(signal: &str, target: &str) -> bool {
         .success()
 }
 
-fn memsize() -> u64 {
+fn sysctl(name: &str) -> u64 {
     let out = Command::new("/usr/sbin/sysctl")
-        .args(["-n", "hw.memsize"])
+        .args(["-n", name])
         .output()
         .expect("failed to run sysctl");
     String::from_utf8(out.stdout)
         .expect("sysctl output is not UTF-8")
         .trim()
         .parse()
-        .expect("hw.memsize is not a number")
+        .unwrap_or_else(|_| panic!("{name} is not a number"))
+}
+
+fn memsize() -> u64 {
+    sysctl("hw.memsize")
+}
+
+fn device() -> String {
+    format!(
+        "{} cores, {:.1}G",
+        sysctl("hw.ncpu"),
+        memsize() as f64 / GIB as f64
+    )
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1}M", bytes as f64 / MIB as f64)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before 1970")
+        .as_secs()
+}
+
+fn canonical(path: &Path) -> String {
+    fs::canonicalize(path)
+        .expect("canonicalize")
+        .display()
+        .to_string()
+}
+
+type Block = HashMap<String, String>;
+
+fn number(block: &Block, key: &str) -> u64 {
+    block
+        .get(key)
+        .unwrap_or_else(|| panic!("`{key}` missing from {block:?}"))
+        .parse()
+        .unwrap_or_else(|_| panic!("`{key}` is not a number in {block:?}"))
 }
 
 fn held(name: &str) -> String {
@@ -59,15 +102,19 @@ fn held(name: &str) -> String {
     )
 }
 
-fn waiting(queue: &str) -> Vec<&str> {
+fn sizes(queue: &str) -> Vec<(&str, &str)> {
     queue
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             fields.next()?.parse::<usize>().ok()?;
-            fields.next()
+            Some((fields.next()?, fields.next()?))
         })
         .collect()
+}
+
+fn waiting(queue: &str) -> Vec<&str> {
+    sizes(queue).into_iter().map(|(task, _)| task).collect()
 }
 
 struct Occupancy {
@@ -80,16 +127,29 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(name: &str, budget: u64, costs: &[(&str, u64)]) -> Self {
+    fn bare(name: &str) -> Self {
         let dir = env::temp_dir().join(format!("maitred-seat-{}-{name}", process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("temp dir");
-        let mut config = format!("headroom = 0\nusual_apps = {}\n", memsize() - budget * GIB);
-        for (task, cost) in costs {
-            config += &format!("cost.{task} = {cost}G\n");
-        }
-        fs::write(dir.join("config"), config).expect("write config");
         Self { dir }
+    }
+
+    fn new(name: &str, budget: u64, costs: &[(&str, u64)]) -> Self {
+        let costs: Vec<(&str, u64)> = costs
+            .iter()
+            .map(|&(task, cost)| (task, cost * GIB))
+            .collect();
+        Self::sized(name, budget * GIB, &costs)
+    }
+
+    fn sized(name: &str, budget: u64, costs: &[(&str, u64)]) -> Self {
+        let sandbox = Self::bare(name);
+        let mut config = format!("headroom = 0\nusual_apps = {}\n", memsize() - budget);
+        for (task, cost) in costs {
+            config += &format!("cost.{task} = {cost}\n");
+        }
+        fs::write(sandbox.path("config"), config).expect("write config");
+        sandbox
     }
 
     fn seat(&self, name: &str, task: &str, script: &str) -> Seat {
@@ -107,7 +167,10 @@ impl Sandbox {
         let mut command = Command::new(BIN);
         command
             .args(["seat", task, "--", "/bin/sh", "-c"])
-            .arg(format!("echo $$ > {name}.group; {script}"))
+            .arg(format!(
+                "echo $$ > '{}/{name}.group'; {script}",
+                self.dir.display()
+            ))
             .current_dir(&self.dir)
             .env("MAITRED_STATE_DIR", &self.dir)
             .env("MAITRED_PRESSURE", "normal")
@@ -154,6 +217,88 @@ impl Sandbox {
             peak = peak.max(running.len());
         }
         Occupancy { running, peak }
+    }
+
+    fn run(&self, task: &str, dir: &Path, script: &str) -> (u64, u64) {
+        let start = unix_now();
+        let mut seat = self.seat_with("run", task, script, |command| {
+            command.current_dir(dir);
+        });
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+        (start, unix_now())
+    }
+
+    fn queued_cost(&self, task: &str, dir: &Path) -> String {
+        let waiter = self.seat_with("waiter", task, "echo start waiter >> trace", |command| {
+            command.current_dir(dir).env("MAITRED_PRESSURE", "warning");
+        });
+        let mut cost = None;
+        assert!(
+            eventually(|| {
+                cost = sizes(&self.queue())
+                    .first()
+                    .map(|(_, size)| size.to_string());
+                cost.is_some()
+            }),
+            "{}",
+            waiter.stderr()
+        );
+        cost.unwrap_or_default()
+    }
+
+    fn blocks(&self) -> Vec<Block> {
+        self.read("costs")
+            .split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| {
+                block
+                    .lines()
+                    .filter_map(|line| line.split_once(" = "))
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn block(&self, project: &str) -> Option<Block> {
+        self.blocks()
+            .into_iter()
+            .find(|block| block.get("project").map(String::as_str) == Some(project))
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .env_clear()
+            .env("HOME", &self.dir)
+            .env("PATH", env::var_os("PATH").expect("PATH is not set"))
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&self.dir)
+            .output()
+            .expect("failed to run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn clean_costs(&self, dir: &Path, delete: bool) -> String {
+        let mut command = Command::new(BIN);
+        command
+            .args(["clean", "--costs"])
+            .current_dir(dir)
+            .env("MAITRED_STATE_DIR", &self.dir);
+        if delete {
+            command.arg("--delete");
+        }
+        let out = command.output().expect("failed to run maitred clean");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("clean output is not UTF-8")
     }
 
     fn queue(&self) -> String {
@@ -471,5 +616,303 @@ fn pressure_override_is_ignored_in_the_default_state_dir() {
         !seat.stderr().contains("MAITRED_PRESSURE"),
         "{}",
         seat.stderr()
+    );
+}
+
+#[test]
+fn built_in_costs_cover_the_four_first_release_tasks() {
+    let sandbox = Sandbox::bare("defaults");
+    let tasks = ["ios-build", "gradle-build", "ios-sim", "android-emu"];
+    let mut waiters = Vec::new();
+    for task in tasks {
+        waiters.push(sandbox.seat_with(
+            task,
+            task,
+            &format!("echo start {task} >> trace"),
+            |command| {
+                command.env("MAITRED_PRESSURE", "warning");
+            },
+        ));
+        assert!(
+            eventually(|| waiting(&sandbox.queue()).contains(&task)),
+            "{}",
+            waiters[waiters.len() - 1].stderr()
+        );
+    }
+    assert_eq!(
+        sizes(&sandbox.queue()),
+        [
+            ("ios-build", "4.0G"),
+            ("gradle-build", "10.0G"),
+            ("ios-sim", "4.0G"),
+            ("android-emu", "4.0G"),
+        ]
+    );
+    assert!(sandbox.started().is_empty());
+}
+
+#[test]
+fn a_project_without_a_record_waits_with_the_default_cost() {
+    let sandbox = Sandbox::sized("first-use", GIB, &[("job", 32 * MIB)]);
+    assert_eq!(sandbox.queued_cost("job", &sandbox.dir), "32.0M");
+    assert!(
+        sandbox.block(&canonical(&sandbox.dir)).is_none(),
+        "{}",
+        sandbox.read("costs")
+    );
+}
+
+#[test]
+fn a_finished_seat_records_its_peak_for_this_device_and_project() {
+    let sandbox = Sandbox::sized("record", GIB, &[("job", 32 * MIB)]);
+    let (start, end) = sandbox.run("job", &sandbox.dir, &format!("{DD} | /bin/sleep 0.5"));
+
+    let blocks = sandbox.blocks();
+    assert_eq!(blocks.len(), 1, "{}", sandbox.read("costs"));
+    let block = &blocks[0];
+    assert_eq!(block["device"], device());
+    assert_eq!(block["project"], canonical(&sandbox.dir));
+    let peak = number(block, "peak.job");
+    assert!((64 * MIB..128 * MIB).contains(&peak), "peak {peak}");
+    let at = number(block, "peak_at.job");
+    assert!(
+        (start..=end).contains(&at),
+        "peak_at {at} outside {start}..={end}"
+    );
+}
+
+#[test]
+fn a_recorded_peak_only_rises() {
+    let sandbox = Sandbox::sized("ratchet", GIB, &[("job", 32 * MIB)]);
+    let project = canonical(&sandbox.dir);
+    let recorded = || {
+        let block = sandbox
+            .block(&project)
+            .unwrap_or_else(|| panic!("no block for {project}:\n{}", sandbox.read("costs")));
+        (number(&block, "peak.job"), number(&block, "peak_at.job"))
+    };
+
+    sandbox.run("job", &sandbox.dir, &format!("{DD} | /bin/sleep 0.5"));
+    let (first, first_at) = recorded();
+    assert!(first > 32 * MIB, "peak {first}");
+
+    sandbox.run("job", &sandbox.dir, "true");
+    assert_eq!(recorded(), (first, first_at));
+    assert_eq!(sandbox.queued_cost("job", &sandbox.dir), mib(first));
+
+    let (start, end) = sandbox.run(
+        "job",
+        &sandbox.dir,
+        &format!("{DD} | /bin/sleep 0.5 & {DD} | /bin/sleep 0.5 & wait"),
+    );
+    let (higher, higher_at) = recorded();
+    assert!(higher > first, "peak {higher} after {first}");
+    assert!(
+        (start..=end).contains(&higher_at),
+        "peak_at {higher_at} outside {start}..={end}"
+    );
+}
+
+#[test]
+fn worktrees_share_their_repository_peak_and_other_repositories_keep_their_own() {
+    let sandbox = Sandbox::sized("projects", GIB, &[("job", 32 * MIB)]);
+    for repo in ["a", "b"] {
+        sandbox.git(&["init", "-q", repo]);
+        sandbox.git(&["-C", repo, "commit", "-q", "--allow-empty", "-m", "init"]);
+    }
+    sandbox.git(&["-C", "a", "worktree", "add", "-q", "--detach", "../a-wt"]);
+    let (a, b) = (sandbox.path("a"), sandbox.path("b"));
+    let (a_project, b_project) = (canonical(&a.join(".git")), canonical(&b.join(".git")));
+
+    sandbox.run("job", &a, &format!("{DD} | /bin/sleep 0.5"));
+    let peak = number(
+        &sandbox
+            .block(&a_project)
+            .expect("no block for repository a"),
+        "peak.job",
+    );
+    assert!(peak > 32 * MIB, "peak {peak}");
+    assert_eq!(sandbox.queued_cost("job", &sandbox.path("a-wt")), mib(peak));
+
+    sandbox.run("job", &b, "true");
+    assert_eq!(sandbox.queued_cost("job", &b), "32.0M");
+
+    let projects: Vec<String> = sandbox
+        .blocks()
+        .iter()
+        .map(|block| block["project"].clone())
+        .collect();
+    assert_eq!(
+        projects,
+        [a_project, b_project],
+        "{}",
+        sandbox.read("costs")
+    );
+}
+
+#[test]
+fn seats_ending_together_all_record_their_peaks() {
+    let names: Vec<String> = (0..16).map(|n| format!("t{n}")).collect();
+    let costs: Vec<(&str, u64)> = names.iter().map(|name| (name.as_str(), MIB)).collect();
+    let sandbox = Sandbox::sized("together", GIB, &costs);
+    let mut seats: Vec<Seat> = names
+        .iter()
+        .map(|name| sandbox.seat(name, name, &held(name)))
+        .collect();
+    assert!(
+        eventually(|| sandbox.started().len() == names.len()),
+        "{}",
+        sandbox.read("trace")
+    );
+    assert!(eventually(|| seats.iter().all(Seat::group_recorded)));
+
+    let lock = File::options()
+        .write(true)
+        .open(sandbox.path("lock"))
+        .expect("open the state lock");
+    lock.lock().expect("hold the state lock");
+    for name in &names {
+        sandbox.release(name);
+    }
+    assert!(
+        eventually(|| sandbox.occupancy().running.is_empty()),
+        "{}",
+        sandbox.read("trace")
+    );
+    thread::sleep(THREE_POLLS);
+    drop(lock);
+
+    for seat in &mut seats {
+        assert_eq!(seat.exit_code(), Some(0), "{}", seat.stderr());
+    }
+    let block = sandbox
+        .block(&canonical(&sandbox.dir))
+        .unwrap_or_else(|| panic!("no block:\n{}", sandbox.read("costs")));
+    for name in &names {
+        assert!(
+            block.contains_key(&format!("peak.{name}")),
+            "peak.{name} missing:\n{}",
+            sandbox.read("costs")
+        );
+    }
+    let mut after = sandbox.seat("after", "t0", "true");
+    assert_eq!(after.exit_code(), Some(0), "{}", after.stderr());
+}
+
+#[test]
+fn a_waiter_takes_up_a_peak_recorded_while_it_waits() {
+    let sandbox = Sandbox::sized("recalc", GIB, &[("job", 32 * MIB)]);
+    let mut holder = sandbox.seat(
+        "holder",
+        "job",
+        &format!("{DD} | /bin/sleep 0.5; {}", held("holder")),
+    );
+    assert!(eventually(|| sandbox.started() == ["holder"]));
+    let _waiter = sandbox.seat_with("waiter", "job", "echo start waiter >> trace", |command| {
+        command.env("MAITRED_PRESSURE", "warning");
+    });
+    assert!(eventually(|| sizes(&sandbox.queue()) == [("job", "32.0M")]));
+
+    sandbox.release("holder");
+    assert_eq!(holder.exit_code(), Some(0), "{}", holder.stderr());
+    let peak = number(
+        &sandbox
+            .block(&canonical(&sandbox.dir))
+            .expect("no block after the holder ended"),
+        "peak.job",
+    );
+    let expected = mib(peak);
+    assert!(
+        eventually(|| sizes(&sandbox.queue()) == [("job", expected.as_str())]),
+        "{}",
+        sandbox.queue()
+    );
+}
+
+#[test]
+fn clean_costs_shows_this_projects_peaks_and_delete_restores_the_default() {
+    let sandbox = Sandbox::sized("clean-costs", GIB, &[("job", 32 * MIB)]);
+    let (p, q) = (sandbox.path("p"), sandbox.path("q"));
+    for project in [&p, &q] {
+        fs::create_dir_all(project).expect("project dir");
+        sandbox.run("job", project, &format!("{DD} | /bin/sleep 0.5"));
+    }
+    let peak = number(
+        &sandbox.block(&canonical(&p)).expect("no block for p"),
+        "peak.job",
+    );
+
+    let preview = sandbox.clean_costs(&p, false);
+    assert!(
+        preview.lines().any(|line| line
+            .split_whitespace()
+            .take(2)
+            .eq([mib(peak).as_str(), "job"])),
+        "{preview}"
+    );
+    assert_eq!(sandbox.queued_cost("job", &p), mib(peak));
+
+    sandbox.clean_costs(&p, true);
+    assert_eq!(sandbox.queued_cost("job", &p), "32.0M");
+    assert_eq!(sandbox.clean_costs(&p, false), "기록된 비용 없음\n");
+    assert!(
+        sandbox.block(&canonical(&q)).is_some(),
+        "{}",
+        sandbox.read("costs")
+    );
+}
+
+#[test]
+fn a_run_reuses_its_own_projects_leftover_instead_of_adding_to_it() {
+    let sandbox = Sandbox::sized(
+        "reuse",
+        160 * MIB,
+        &[("job", 100 * MIB), ("other", 40 * MIB)],
+    );
+    let (p, q) = (sandbox.path("p"), sandbox.path("q"));
+    for project in [&p, &q] {
+        fs::create_dir_all(project).expect("project dir");
+    }
+    let trace = sandbox.path("trace");
+    let in_dir = |dir: &Path| {
+        let dir = dir.to_path_buf();
+        move |command: &mut Command| {
+            command.current_dir(dir);
+        }
+    };
+
+    let mut leftover = sandbox.seat_with(
+        "leftover",
+        "job",
+        &format!("({DD} | /bin/sleep 30) >/dev/null 2>&1 & /bin/sleep 0.5"),
+        in_dir(&p),
+    );
+    assert_eq!(leftover.exit_code(), Some(0), "{}", leftover.stderr());
+    let mut other = sandbox.seat("other", "other", &held("other"));
+    assert!(eventually(|| sandbox.started() == ["other"]));
+
+    let mut here = sandbox.seat_with(
+        "here",
+        "job",
+        &format!("echo start here >> '{}'", trace.display()),
+        in_dir(&p),
+    );
+    assert_eq!(here.exit_code(), Some(0), "{}", here.stderr());
+    assert_eq!(sandbox.started(), ["other", "here"]);
+
+    let mut there = sandbox.seat_with(
+        "there",
+        "job",
+        &format!("echo start there >> '{}'", trace.display()),
+        in_dir(&q),
+    );
+    assert!(eventually(|| there.stderr().contains("예산 부족")));
+    assert!(never(|| sandbox.started().len() > 2));
+    sandbox.release("other");
+    assert_eq!(there.exit_code(), Some(0), "{}", there.stderr());
+    assert_eq!(other.exit_code(), Some(0), "{}", other.stderr());
+    assert!(
+        leftover.group_alive(),
+        "the leftover ended before the test did"
     );
 }

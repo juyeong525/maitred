@@ -42,6 +42,10 @@ impl SystemMemory {
     }
 }
 
+pub fn cores() -> io::Result<libc::c_int> {
+    darwin::cores()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessId {
     pub pid: u32,
