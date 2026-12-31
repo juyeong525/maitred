@@ -1,5 +1,6 @@
 mod config;
 mod costs;
+mod device;
 mod state;
 
 use std::collections::HashMap;
@@ -25,8 +26,8 @@ const CLEAN: &str = "maitred clean:";
 const POLL: Duration = Duration::from_millis(200);
 const INTERVAL: Duration = Duration::from_millis(100);
 
-pub fn seat(task: String, cmd: Vec<String>) -> ExitCode {
-    take_seat(task, &cmd).unwrap_or_else(|err| {
+pub fn seat(task: String, device: Option<String>, cmd: Vec<String>) -> ExitCode {
+    take_seat(task, device.as_deref(), &cmd).unwrap_or_else(|err| {
         eprintln!("{SEAT} {err}");
         ExitCode::FAILURE
     })
@@ -46,15 +47,16 @@ pub fn costs(delete: bool) -> ExitCode {
     })
 }
 
-fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
+fn take_seat(task: String, device: Option<&str>, cmd: &[String]) -> Result<ExitCode, String> {
     let (program, rest) = cmd.split_first().ok_or("실행할 명령이 없습니다")?;
     let dir = StateDir::locate(SEAT)?;
     let config = Config::load(dir.config())?;
     let default = config.cost(&task)?;
     let forced = forced_pressure(&dir)?;
+    let device = device.map(|id| device::find(id, &dir)).transpose()?;
     let total = system_memory()?.total;
     let budget = config.budget(total);
-    let device = device(total)?;
+    let machine = machine(total)?;
     let id = ProcessId::of(process::id()).ok_or("자기 프로세스를 읽지 못했습니다")?;
     let mut seat = Seat {
         id,
@@ -64,7 +66,10 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
             project: project()?,
             task,
         },
-        bundle: Bundle { memory: default },
+        bundle: Bundle {
+            memory: default,
+            device,
+        },
         since: unix_now(),
         dir: env::current_dir()
             .map(|dir| dir.display().to_string())
@@ -75,9 +80,9 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
 
     let locked = dir.lock()?;
     let records = locked.load()?;
-    if nested(&records) {
+    if let Some(outer) = nested(&records) {
         drop(locked);
-        return Ok(exec(program, rest));
+        return exec_nested(&seat, outer, program, rest);
     }
     seat.ticket = records
         .seats
@@ -86,7 +91,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
         .max()
         .unwrap_or(0)
         + 1;
-    seat.bundle.memory = cost(&locked, &device, &seat.kind, default)?;
+    seat.bundle.memory = cost(&locked, &machine, &seat.kind, default)?;
     locked.write_seat(&seat)?;
     drop(locked);
 
@@ -95,12 +100,12 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     loop {
         let locked = dir.lock()?;
         let records = locked.load()?;
-        if nested(&records) {
+        if let Some(outer) = nested(&records) {
             locked.remove_seat(seat.id.pid)?;
             drop(locked);
-            return Ok(exec(program, rest));
+            return exec_nested(&seat, outer, program, rest);
         }
-        let memory = cost(&locked, &device, &seat.kind, default)?;
+        let memory = cost(&locked, &machine, &seat.kind, default)?;
         if memory != seat.bundle.memory || !records.seats.iter().any(|other| other.id == seat.id) {
             seat.bundle.memory = memory;
             locked.write_seat(&seat)?;
@@ -143,7 +148,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     });
     if let Err(err) = dir
         .lock()
-        .and_then(|locked| leave(&locked, &seat, &device, run.as_ref().ok()))
+        .and_then(|locked| leave(&locked, &seat, &machine, run.as_ref().ok()))
     {
         eprintln!("{SEAT} {err}");
     }
@@ -154,7 +159,7 @@ fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
     }
 }
 
-fn leave(locked: &Locked, seat: &Seat, device: &str, run: Option<&Run>) -> Result<(), String> {
+fn leave(locked: &Locked, seat: &Seat, machine: &str, run: Option<&Run>) -> Result<(), String> {
     if let Some(run) = run {
         for process in &run.leftover.processes {
             locked.write_daemon(&Daemon {
@@ -166,29 +171,29 @@ fn leave(locked: &Locked, seat: &Seat, device: &str, run: Option<&Run>) -> Resul
                 kind: seat.kind.clone(),
             })?;
         }
-        if let Err(err) = calibrate(locked, device, &seat.kind, run.peak_lifetime_max) {
+        if let Err(err) = calibrate(locked, machine, &seat.kind, run.peak_lifetime_max) {
             eprintln!("{SEAT} {err}");
         }
     }
     locked.remove_seat(seat.id.pid)
 }
 
-fn calibrate(locked: &Locked, device: &str, kind: &Kind, peak: u64) -> Result<(), String> {
+fn calibrate(locked: &Locked, machine: &str, kind: &Kind, peak: u64) -> Result<(), String> {
     let mut costs = locked.costs()?;
-    if costs.raise(device, kind, peak, unix_now()) {
+    if costs.raise(machine, kind, peak, unix_now()) {
         locked.save_costs(&costs)?;
     }
     Ok(())
 }
 
-fn cost(locked: &Locked, device: &str, kind: &Kind, default: u64) -> Result<u64, String> {
+fn cost(locked: &Locked, machine: &str, kind: &Kind, default: u64) -> Result<u64, String> {
     Ok(locked
         .costs()?
-        .peak(device, kind)
+        .peak(machine, kind)
         .map_or(default, |peak| peak.bytes.max(default)))
 }
 
-fn device(total: u64) -> Result<String, String> {
+fn machine(total: u64) -> Result<String, String> {
     let cores = memory::cores().map_err(|err| err.to_string())?;
     Ok(format!("{cores} cores, {}", size::human(total)))
 }
@@ -212,11 +217,11 @@ fn project() -> Result<String, String> {
 
 fn recorded_costs(delete: bool) -> Result<ExitCode, String> {
     let dir = StateDir::locate(CLEAN)?;
-    let device = device(system_memory()?.total)?;
+    let machine = machine(system_memory()?.total)?;
     let project = project()?;
     let locked = dir.lock()?;
     let mut costs = locked.costs()?;
-    let Some(block) = costs.forget(&device, &project) else {
+    let Some(block) = costs.forget(&machine, &project) else {
         println!("기록된 비용 없음");
         return Ok(ExitCode::SUCCESS);
     };
@@ -254,6 +259,7 @@ fn ago(seconds: u64) -> String {
 
 enum Wait {
     Ahead(usize),
+    Device { id: String, task: String, pid: u32 },
     Pressure(Pressure),
     Budget { used: u64, need: u64, budget: u64 },
 }
@@ -263,9 +269,25 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
         .seats
         .iter()
         .filter(|other| other.state == State::Waiting && other.ticket < me.ticket)
+        .filter(|other| {
+            other
+                .bundle
+                .device
+                .as_deref()
+                .is_none_or(|device| holder_of(records, device).is_none())
+        })
         .count();
     if ahead > 0 {
         return Err(Wait::Ahead(ahead));
+    }
+    if let Some(device) = &me.bundle.device
+        && let Some(holder) = holder_of(records, device)
+    {
+        return Err(Wait::Device {
+            id: device.clone(),
+            task: holder.kind.task.clone(),
+            pid: holder.id.pid,
+        });
     }
     if pressure != Pressure::Normal {
         return Err(Wait::Pressure(pressure));
@@ -291,6 +313,13 @@ fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Resul
     }
 }
 
+fn holder_of<'a>(records: &'a Records, device: &str) -> Option<&'a Seat> {
+    records
+        .seats
+        .iter()
+        .find(|seat| seat.state == State::Seated && seat.bundle.device.as_deref() == Some(device))
+}
+
 fn usage<'a>(leftover: &'a HashMap<Kind, u64>, seated: impl Iterator<Item = &'a Seat>) -> u64 {
     let mut kinds: HashMap<&Kind, (u64, u64)> = leftover
         .iter()
@@ -309,6 +338,7 @@ impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Wait::Ahead(count) => write!(f, "앞에 {count}개"),
+            Wait::Device { id, task, pid } => write!(f, "기기 {id} 사용 중 ({task}, pid {pid})"),
             Wait::Pressure(pressure) => write!(f, "메모리 압력 {}", pressure.as_str()),
             Wait::Budget { used, need, budget } => write!(
                 f,
@@ -321,15 +351,29 @@ impl fmt::Display for Wait {
     }
 }
 
-fn nested(records: &Records) -> bool {
+fn nested(records: &Records) -> Option<&Seat> {
     // SAFETY: getpgrp has no preconditions and cannot fail.
     let own = unsafe { libc::getpgrp() };
-    records.seats.iter().any(|seat| {
+    records.seats.iter().find(|seat| {
         seat.state == State::Seated
             && seat.group.is_some_and(|group| {
                 libc::pid_t::try_from(group.pid) == Ok(own) && group.group_alive()
             })
     })
+}
+
+fn exec_nested(
+    seat: &Seat,
+    outer: &Seat,
+    program: &str,
+    rest: &[String],
+) -> Result<ExitCode, String> {
+    match &seat.bundle.device {
+        Some(id) if outer.bundle.device.as_ref() != Some(id) => Err(format!(
+            "seat 안의 seat는 바깥 seat가 잡은 기기만 쓸 수 있습니다 (요청한 기기: {id}). 바깥 seat에 `--device {id}` 옵션을 붙이세요"
+        )),
+        _ => Ok(exec(program, rest)),
+    }
 }
 
 fn exec(program: &str, rest: &[String]) -> ExitCode {
@@ -378,8 +422,14 @@ fn list() -> Result<ExitCode, String> {
     println!("대기 {}개", waiting.len());
     let now = unix_now();
     for (index, seat) in waiting.iter().enumerate() {
+        let device = seat
+            .bundle
+            .device
+            .as_ref()
+            .map(|id| format!("  기기 {id}"))
+            .unwrap_or_default();
         println!(
-            "{:>3}  {}  {}  {}초  pid {}  {}  {}",
+            "{:>3}  {}  {}{device}  {}초  pid {}  {}  {}",
             index + 1,
             seat.kind.task,
             size::human(seat.bundle.memory),

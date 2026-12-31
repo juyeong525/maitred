@@ -1,10 +1,11 @@
 ---------------------------- MODULE Seat ----------------------------
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Seats, Budget, Cost, Needs, MaxDaemon,
-          AllAtOnce, LoneRule, KeepWhileCommandRuns
+CONSTANTS Seats, Budget, Cost, Needs, MaxDaemon, Recurring,
+          AllAtOnce, LoneRule, KeepWhileCommandRuns, PassOnlyWhileBusy
 
 Resources == {"mem", "dev"}
+Devices == Resources \ {"mem"}
 
 VARIABLES phase, alive, cmd, held, ticket, daemons, pressure
 
@@ -24,15 +25,16 @@ SumCost(S) ==
     IF S = {} THEN 0
     ELSE LET x == CHOOSE y \in S : TRUE IN Cost[x] + SumCost(S \ {x})
 
-Max(S) == IF S = {} THEN 0 ELSE CHOOSE m \in S : \A x \in S : x <= m
-
 Records == {s \in Seats : phase[s] \in {"waiting", "seated"}}
 Live(s) == alive[s] \/ (KeepWhileCommandRuns /\ cmd[s] = "running")
 LiveRecords == {s \in Records : Live(s)}
 Gone == Records \ LiveRecords
 Waiters == {s \in LiveRecords : phase[s] = "waiting"}
 Holders(r) == {s \in LiveRecords : r \in held[s]}
-IsHead(s) == \A t \in Waiters : ticket[s] <= ticket[t]
+DeviceBusy(t) == \E r \in Needs[t] \cap Devices : Holders(r) # {}
+Passable(t) == IF PassOnlyWhileBusy THEN DeviceBusy(t) ELSE Needs[t] \cap Devices # {}
+IsHead(s) == \A t \in Waiters : ticket[t] < ticket[s] => Passable(t)
+Rank(t) == Cardinality({u \in LiveRecords : ticket[u] < ticket[t]}) + 1
 
 Fits(s, r) ==
     CASE r = "mem" -> \/ LoneRule /\ Holders("mem") = {}
@@ -52,12 +54,15 @@ Init ==
     /\ pressure = "normal"
 
 Arrive(s) ==
-    /\ phase[s] = "idle"
+    /\ phase[s] = "idle" \/ (phase[s] = "done" /\ s \in Recurring)
     /\ alive[s]
     /\ phase' = [PhaseAfterReap EXCEPT ![s] = "waiting"]
     /\ held' = HeldAfterReap
-    /\ ticket' = [ticket EXCEPT ![s] = Max({ticket[t] : t \in LiveRecords}) + 1]
-    /\ UNCHANGED <<alive, cmd, daemons, pressure>>
+    /\ cmd' = [cmd EXCEPT ![s] = "none"]
+    /\ ticket' = [t \in Seats |->
+                    IF t = s THEN Cardinality(LiveRecords) + 1
+                    ELSE IF t \in LiveRecords THEN Rank(t) ELSE 0]
+    /\ UNCHANGED <<alive, daemons, pressure>>
 
 Admit(s) ==
     /\ AllAtOnce
@@ -152,7 +157,8 @@ DeviceExclusive == Cardinality(Holders("dev")) <= 1
 
 FifoOrder ==
     \A s, t \in LiveRecords :
-        phase[s] = "seated" /\ phase[t] = "waiting" => ticket[s] < ticket[t]
+        phase[s] = "seated" /\ phase[t] = "waiting" /\ ticket[t] < ticket[s]
+            => (Needs[t] \ Needs[s]) \cap Devices # {}
 
 RunningCommandHoldsSeat ==
     \A s \in Seats : cmd[s] = "running" => s \in LiveRecords /\ phase[s] = "seated"

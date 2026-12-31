@@ -10,6 +10,7 @@ use crate::memory::ProcessId;
 
 pub struct Bundle {
     pub memory: u64,
+    pub device: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,7 @@ impl Seat {
             kind: fields.kind()?,
             bundle: Bundle {
                 memory: fields.number("memory")?,
+                device: fields.get("device").map(str::to_owned),
             },
             since: fields.number("since")?,
             dir: fields.get("dir")?.to_owned(),
@@ -91,6 +93,9 @@ impl Seat {
             ("dir", self.dir.clone()),
             ("cmd", self.cmd.clone()),
         ];
+        if let Some(device) = &self.bundle.device {
+            pairs.push(("device", device.clone()));
+        }
         if let Some(group) = self.group {
             pairs.push(("group_pid", group.pid.to_string()));
             pairs.push(("group_start", group.start.to_string()));
