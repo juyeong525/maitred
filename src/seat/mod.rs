@@ -1,0 +1,272 @@
+mod config;
+mod state;
+
+use std::env;
+use std::fmt;
+use std::os::unix::process::CommandExt;
+use std::process::{self, Command, ExitCode};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::exit;
+use crate::memory::{self, Pressure, ProcessId, Run, RunError, SystemMemory};
+use crate::size;
+use config::Config;
+use state::{Bundle, Daemon, Locked, Records, Seat, State, StateDir};
+
+const SEAT: &str = "maitred seat:";
+const QUEUE: &str = "maitred queue:";
+const POLL: Duration = Duration::from_millis(200);
+const INTERVAL: Duration = Duration::from_millis(100);
+
+pub fn seat(task: String, cmd: Vec<String>) -> ExitCode {
+    take_seat(task, &cmd).unwrap_or_else(|err| {
+        eprintln!("{SEAT} {err}");
+        ExitCode::FAILURE
+    })
+}
+
+pub fn queue() -> ExitCode {
+    list().unwrap_or_else(|err| {
+        eprintln!("{QUEUE} {err}");
+        ExitCode::FAILURE
+    })
+}
+
+fn take_seat(task: String, cmd: &[String]) -> Result<ExitCode, String> {
+    let (program, rest) = cmd.split_first().ok_or("실행할 명령이 없습니다")?;
+    let dir = StateDir::locate(SEAT)?;
+    let config = Config::load(dir.config())?;
+    let bundle = Bundle {
+        memory: config.cost(&task)?,
+    };
+    let forced = forced_pressure(&dir)?;
+    let budget = config.budget(system_memory()?.total);
+    let id = ProcessId::of(process::id()).ok_or("자기 프로세스를 읽지 못했습니다")?;
+    let mut seat = Seat {
+        id,
+        ticket: 0,
+        state: State::Waiting,
+        task,
+        bundle,
+        since: unix_now(),
+        dir: env::current_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
+        cmd: cmd.join(" "),
+        group: None,
+    };
+
+    let locked = dir.lock()?;
+    let records = locked.load()?;
+    if nested(&records) {
+        drop(locked);
+        return Ok(exec(program, rest));
+    }
+    seat.ticket = records
+        .seats
+        .iter()
+        .map(|other| other.ticket)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    locked.write_seat(&seat)?;
+    drop(locked);
+
+    let joined = Instant::now();
+    let mut announced = false;
+    loop {
+        let locked = dir.lock()?;
+        let records = locked.load()?;
+        if nested(&records) {
+            locked.remove_seat(seat.id.pid)?;
+            drop(locked);
+            return Ok(exec(program, rest));
+        }
+        if !records.seats.iter().any(|other| other.id == seat.id) {
+            locked.write_seat(&seat)?;
+        }
+        let pressure = match forced {
+            Some(pressure) => pressure,
+            None => system_memory()?.pressure,
+        };
+        match admit(&seat, &records, pressure, budget) {
+            Ok(()) => {
+                seat.state = State::Seated;
+                locked.write_seat(&seat)?;
+                break;
+            }
+            Err(wait) if !announced => {
+                eprintln!("{SEAT} {} 대기 — {wait}", seat.task);
+                announced = true;
+            }
+            Err(_) => {}
+        }
+        drop(locked);
+        thread::sleep(POLL);
+    }
+    if announced {
+        eprintln!(
+            "{SEAT} {} 입장 ({}초 대기)",
+            seat.task,
+            joined.elapsed().as_secs()
+        );
+    }
+
+    let run = memory::spawn(Command::new(program).args(rest)).and_then(|running| {
+        if let Some(group) = running.group() {
+            seat.group = Some(group);
+            if let Err(err) = dir.lock().and_then(|locked| locked.write_seat(&seat)) {
+                eprintln!("{SEAT} {err}");
+            }
+        }
+        running.wait(INTERVAL, |_| {})
+    });
+    if let Err(err) = dir
+        .lock()
+        .and_then(|locked| leave(&locked, &seat, run.as_ref().ok()))
+    {
+        eprintln!("{SEAT} {err}");
+    }
+    match run {
+        Ok(run) => Ok(exit::status(run.status)),
+        Err(RunError::Spawn(err)) => Ok(exit::spawn_failed(SEAT, program, &err)),
+        Err(RunError::Wait(err)) => Err(format!("{program}: {err}")),
+    }
+}
+
+fn leave(locked: &Locked, seat: &Seat, run: Option<&Run>) -> Result<(), String> {
+    for process in run.map_or(&[][..], |run| &run.leftover.processes) {
+        locked.write_daemon(&Daemon {
+            id: ProcessId {
+                pid: process.pid,
+                start: process.start,
+            },
+            name: process.name.clone(),
+            task: seat.task.clone(),
+        })?;
+    }
+    locked.remove_seat(seat.id.pid)
+}
+
+enum Wait {
+    Ahead(usize),
+    Pressure(Pressure),
+    Budget { used: u64, need: u64, budget: u64 },
+}
+
+fn admit(me: &Seat, records: &Records, pressure: Pressure, budget: u64) -> Result<(), Wait> {
+    let ahead = records
+        .seats
+        .iter()
+        .filter(|other| other.state == State::Waiting && other.ticket < me.ticket)
+        .count();
+    if ahead > 0 {
+        return Err(Wait::Ahead(ahead));
+    }
+    if pressure != Pressure::Normal {
+        return Err(Wait::Pressure(pressure));
+    }
+    let mut seated = records
+        .seats
+        .iter()
+        .filter(|other| other.state == State::Seated)
+        .peekable();
+    if seated.peek().is_none() {
+        return Ok(());
+    }
+    let used = seated.map(|other| other.bundle.memory).sum::<u64>() + records.daemon_memory;
+    let need = me.bundle.memory;
+    if used.saturating_add(need) <= budget {
+        Ok(())
+    } else {
+        Err(Wait::Budget { used, need, budget })
+    }
+}
+
+impl fmt::Display for Wait {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Wait::Ahead(count) => write!(f, "앞에 {count}개"),
+            Wait::Pressure(pressure) => write!(f, "메모리 압력 {}", pressure.as_str()),
+            Wait::Budget { used, need, budget } => write!(
+                f,
+                "예산 부족 (사용 중 {} + 이 작업 {} > 예산 {})",
+                size::human(*used),
+                size::human(*need),
+                size::human(*budget)
+            ),
+        }
+    }
+}
+
+fn nested(records: &Records) -> bool {
+    // SAFETY: getpgrp has no preconditions and cannot fail.
+    let own = unsafe { libc::getpgrp() };
+    records.seats.iter().any(|seat| {
+        seat.state == State::Seated
+            && seat.group.is_some_and(|group| {
+                libc::pid_t::try_from(group.pid) == Ok(own) && group.group_alive()
+            })
+    })
+}
+
+fn exec(program: &str, rest: &[String]) -> ExitCode {
+    let err = Command::new(program).args(rest).exec();
+    exit::spawn_failed(SEAT, program, &err)
+}
+
+fn forced_pressure(dir: &StateDir) -> Result<Option<Pressure>, String> {
+    let Some(value) = env::var_os("MAITRED_PRESSURE").filter(|_| dir.overridden) else {
+        return Ok(None);
+    };
+    [Pressure::Normal, Pressure::Warning, Pressure::Critical]
+        .into_iter()
+        .find(|pressure| value.to_str() == Some(pressure.as_str()))
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "MAITRED_PRESSURE는 normal, warning, critical 중 하나여야 합니다: {}",
+                value.display()
+            )
+        })
+}
+
+fn system_memory() -> Result<SystemMemory, String> {
+    SystemMemory::read().map_err(|err| err.to_string())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn list() -> Result<ExitCode, String> {
+    let dir = StateDir::locate(QUEUE)?;
+    let records = dir.lock()?.load()?;
+    let waiting: Vec<&Seat> = records
+        .seats
+        .iter()
+        .filter(|seat| seat.state == State::Waiting)
+        .collect();
+    if waiting.is_empty() {
+        println!("대기 없음");
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("대기 {}개", waiting.len());
+    let now = unix_now();
+    for (index, seat) in waiting.iter().enumerate() {
+        println!(
+            "{:>3}  {}  {}  {}초  pid {}  {}  {}",
+            index + 1,
+            seat.task,
+            size::human(seat.bundle.memory),
+            now.saturating_sub(seat.since),
+            seat.id.pid,
+            seat.dir,
+            seat.cmd
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}

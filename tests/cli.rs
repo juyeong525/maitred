@@ -26,13 +26,8 @@ fn help_lists_all_five_commands() {
 }
 
 #[test]
-fn every_command_reports_not_implemented_and_fails() {
-    let cases: [(&str, &[&str]); 4] = [
-        ("seat", &["seat", "ios-build", "--", "true"]),
-        ("queue", &["queue"]),
-        ("status", &["status"]),
-        ("setup", &["setup"]),
-    ];
+fn unimplemented_commands_report_it_and_fail() {
+    let cases: [(&str, &[&str]); 2] = [("status", &["status"]), ("setup", &["setup"])];
     for (name, args) in cases {
         let out = maitred(args);
         assert_eq!(out.status.code(), Some(1), "exit code of `{name}`");

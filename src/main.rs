@@ -1,6 +1,9 @@
 mod clean;
+mod exit;
 mod measure;
 mod memory;
+mod seat;
+mod size;
 
 use std::process::ExitCode;
 
@@ -38,8 +41,8 @@ enum Command {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Seat { .. } => not_implemented("seat"),
-        Command::Queue => not_implemented("queue"),
+        Command::Seat { task, cmd } => seat::seat(task, cmd),
+        Command::Queue => seat::queue(),
         Command::Status => not_implemented("status"),
         Command::Measure(args) => measure::run(args),
         Command::Setup => not_implemented("setup"),

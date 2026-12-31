@@ -1,0 +1,297 @@
+use std::collections::HashMap;
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use crate::memory::ProcessId;
+
+pub struct Bundle {
+    pub memory: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Waiting,
+    Seated,
+}
+
+pub struct Seat {
+    pub id: ProcessId,
+    pub ticket: u64,
+    pub state: State,
+    pub task: String,
+    pub bundle: Bundle,
+    pub since: u64,
+    pub dir: String,
+    pub cmd: String,
+    pub group: Option<ProcessId>,
+}
+
+pub struct Daemon {
+    pub id: ProcessId,
+    pub name: String,
+    pub task: String,
+}
+
+pub struct Records {
+    pub seats: Vec<Seat>,
+    pub daemon_memory: u64,
+}
+
+impl Seat {
+    fn parse(text: &str) -> Option<Self> {
+        let fields = Fields::parse(text)?;
+        let state = match fields.get("state")? {
+            "waiting" => State::Waiting,
+            "seated" => State::Seated,
+            _ => return None,
+        };
+        let group = match (fields.get("group_pid"), fields.get("group_start")) {
+            (None, None) => None,
+            _ => Some(fields.id("group_pid", "group_start")?),
+        };
+        Some(Self {
+            id: fields.id("pid", "start")?,
+            ticket: fields.number("ticket")?,
+            state,
+            task: fields.get("task")?.to_owned(),
+            bundle: Bundle {
+                memory: fields.number("memory")?,
+            },
+            since: fields.number("since")?,
+            dir: fields.get("dir")?.to_owned(),
+            cmd: fields.get("cmd")?.to_owned(),
+            group,
+        })
+    }
+
+    fn render(&self) -> String {
+        let state = match self.state {
+            State::Waiting => "waiting",
+            State::Seated => "seated",
+        };
+        let mut pairs = vec![
+            ("pid", self.id.pid.to_string()),
+            ("start", self.id.start.to_string()),
+            ("ticket", self.ticket.to_string()),
+            ("state", state.to_owned()),
+            ("task", self.task.clone()),
+            ("memory", self.bundle.memory.to_string()),
+            ("since", self.since.to_string()),
+            ("dir", self.dir.clone()),
+            ("cmd", self.cmd.clone()),
+        ];
+        if let Some(group) = self.group {
+            pairs.push(("group_pid", group.pid.to_string()));
+            pairs.push(("group_start", group.start.to_string()));
+        }
+        render(&pairs)
+    }
+
+    fn live(&self) -> bool {
+        self.id.alive() || self.group.is_some_and(ProcessId::group_alive)
+    }
+}
+
+impl Daemon {
+    fn parse(text: &str) -> Option<Self> {
+        let fields = Fields::parse(text)?;
+        Some(Self {
+            id: fields.id("pid", "start")?,
+            name: fields.get("name")?.to_owned(),
+            task: fields.get("task")?.to_owned(),
+        })
+    }
+
+    fn render(&self) -> String {
+        render(&[
+            ("pid", self.id.pid.to_string()),
+            ("start", self.id.start.to_string()),
+            ("name", self.name.clone()),
+            ("task", self.task.clone()),
+        ])
+    }
+}
+
+struct Fields<'a>(HashMap<&'a str, &'a str>);
+
+impl<'a> Fields<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        text.lines()
+            .map(|line| line.split_once('='))
+            .collect::<Option<_>>()
+            .map(Self)
+    }
+
+    fn get(&self, key: &str) -> Option<&'a str> {
+        self.0.get(key).copied()
+    }
+
+    fn number<T: FromStr>(&self, key: &str) -> Option<T> {
+        self.get(key)?.parse().ok()
+    }
+
+    fn id(&self, pid: &str, start: &str) -> Option<ProcessId> {
+        Some(ProcessId {
+            pid: self.number(pid)?,
+            start: self.number(start)?,
+        })
+    }
+}
+
+fn render(pairs: &[(&str, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{key}={}\n", value.replace(['\n', '\r'], " ")))
+        .collect()
+}
+
+pub struct StateDir {
+    root: PathBuf,
+    prefix: &'static str,
+    pub overridden: bool,
+}
+
+impl StateDir {
+    pub fn locate(prefix: &'static str) -> Result<Self, String> {
+        if let Some(root) = env::var_os("MAITRED_STATE_DIR").filter(|root| !root.is_empty()) {
+            return Ok(Self {
+                root: root.into(),
+                prefix,
+                overridden: true,
+            });
+        }
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or("HOME이 설정되지 않았습니다")?;
+        Ok(Self {
+            root: home.join("Library/Application Support/maitred"),
+            prefix,
+            overridden: false,
+        })
+    }
+
+    pub fn config(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    fn seats(&self) -> PathBuf {
+        self.root.join("seats")
+    }
+
+    fn daemons(&self) -> PathBuf {
+        self.root.join("daemons")
+    }
+
+    pub fn lock(&self) -> Result<Locked<'_>, String> {
+        for dir in [self.seats(), self.daemons()] {
+            fs::create_dir_all(&dir).map_err(context(&dir))?;
+        }
+        let path = self.root.join("lock");
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(context(&path))?;
+        file.lock().map_err(context(&path))?;
+        Ok(Locked {
+            dir: self,
+            _file: file,
+        })
+    }
+}
+
+pub struct Locked<'a> {
+    dir: &'a StateDir,
+    _file: File,
+}
+
+impl Locked<'_> {
+    pub fn load(&self) -> Result<Records, String> {
+        let mut seats = Vec::new();
+        for path in entries(&self.dir.seats())? {
+            match fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| Seat::parse(&text))
+            {
+                Some(seat) if seat.live() => seats.push(seat),
+                Some(_) => remove(&path),
+                None => self.discard(&path),
+            }
+        }
+        let mut daemon_memory = 0;
+        for path in entries(&self.dir.daemons())? {
+            match fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| Daemon::parse(&text))
+            {
+                Some(daemon) => match daemon.id.footprint() {
+                    Some(bytes) => daemon_memory += bytes,
+                    None => remove(&path),
+                },
+                None => self.discard(&path),
+            }
+        }
+        seats.sort_by_key(|seat| seat.ticket);
+        Ok(Records {
+            seats,
+            daemon_memory,
+        })
+    }
+
+    pub fn write_seat(&self, seat: &Seat) -> Result<(), String> {
+        write(&self.dir.seats(), seat.id.pid, &seat.render())
+    }
+
+    pub fn write_daemon(&self, daemon: &Daemon) -> Result<(), String> {
+        write(&self.dir.daemons(), daemon.id.pid, &daemon.render())
+    }
+
+    pub fn remove_seat(&self, pid: u32) -> Result<(), String> {
+        let path = self.dir.seats().join(pid.to_string());
+        match fs::remove_file(&path) {
+            Err(err) if err.kind() != ErrorKind::NotFound => Err(context(&path)(err)),
+            _ => Ok(()),
+        }
+    }
+
+    fn discard(&self, path: &Path) {
+        eprintln!(
+            "{} 읽을 수 없는 기록을 지웁니다: {}",
+            self.dir.prefix,
+            path.display()
+        );
+        remove(path);
+    }
+}
+
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir).map_err(context(dir))? {
+        let entry = entry.map_err(context(dir))?;
+        if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+fn write(dir: &Path, pid: u32, text: &str) -> Result<(), String> {
+    let path = dir.join(pid.to_string());
+    let temp = dir.join(format!(".{pid}"));
+    fs::write(&temp, text)
+        .and_then(|()| fs::rename(&temp, &path))
+        .map_err(context(&path))
+}
+
+fn remove(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+fn context(path: &Path) -> impl Fn(io::Error) -> String + '_ {
+    move |err| format!("{}: {err}", path.display())
+}

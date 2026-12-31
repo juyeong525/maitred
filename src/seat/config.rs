@@ -1,0 +1,85 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::PathBuf;
+
+use crate::size;
+
+const GIB: u64 = 1 << 30;
+
+pub struct Config {
+    path: PathBuf,
+    usual_apps: u64,
+    headroom: u64,
+    costs: BTreeMap<String, u64>,
+}
+
+impl Config {
+    pub fn load(path: PathBuf) -> Result<Self, String> {
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("{}: {err}", path.display())),
+        };
+        let mut config = Self {
+            path,
+            usual_apps: 8 * GIB,
+            headroom: 2 * GIB,
+            costs: BTreeMap::from([
+                ("ios-build".to_owned(), 4 * GIB),
+                ("gradle-build".to_owned(), 10 * GIB),
+            ]),
+        };
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            config
+                .set(line)
+                .map_err(|err| format!("{}:{}: {err}", config.path.display(), index + 1))?;
+        }
+        Ok(config)
+    }
+
+    fn set(&mut self, line: &str) -> Result<(), String> {
+        let (key, value) = line.split_once('=').ok_or("`키 = 값` 꼴이어야 합니다")?;
+        let (key, value) = (key.trim(), value.trim());
+        let bytes = || {
+            size::parse(value).ok_or_else(|| format!("잘못된 크기 `{value}` (예: 512K, 300M, 2G)"))
+        };
+        match key {
+            "usual_apps" => self.usual_apps = bytes()?,
+            "headroom" => self.headroom = bytes()?,
+            _ => {
+                let task = key
+                    .strip_prefix("cost.")
+                    .filter(|task| !task.is_empty())
+                    .ok_or_else(|| format!("모르는 키 `{key}`"))?;
+                let cost = bytes()?;
+                if cost == 0 {
+                    return Err(format!("`{key}`는 0보다 커야 합니다"));
+                }
+                self.costs.insert(task.to_owned(), cost);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn budget(&self, total: u64) -> u64 {
+        total
+            .saturating_sub(self.usual_apps)
+            .saturating_sub(self.headroom)
+    }
+
+    pub fn cost(&self, task: &str) -> Result<u64, String> {
+        self.costs.get(task).copied().ok_or_else(|| {
+            let known: Vec<&str> = self.costs.keys().map(String::as_str).collect();
+            format!(
+                "모르는 작업 `{task}` (알려진 작업: {}). {}에 `cost.{task} = 4G` 줄을 넣으면 추가됩니다",
+                known.join(", "),
+                self.path.display()
+            )
+        })
+    }
+}

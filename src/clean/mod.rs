@@ -11,6 +11,8 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::size;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// 미리보기 대신 대상을 실제로 지운다
@@ -108,13 +110,13 @@ fn report(findings: &Findings) {
         println!(
             "지울 대상 {}개 ({})",
             findings.targets.len(),
-            disk::human(total)
+            size::human(total)
         );
     }
     for target in &findings.targets {
         println!(
             "  {:>7}  {}  {}",
-            disk::human(target.bytes),
+            size::human(target.bytes),
             target.path.display(),
             target.reason
         );
@@ -129,8 +131,8 @@ fn report(findings: &Findings) {
         println!(
             "  {:<8} {} / {}{over}",
             cache.name,
-            disk::human(cache.bytes),
-            disk::human(cache.cap)
+            size::human(cache.bytes),
+            size::human(cache.cap)
         );
     }
     if !findings.skipped.is_empty() {
@@ -169,7 +171,7 @@ fn delete(targets: &[Target]) -> ExitCode {
         }
     }
     if deleted > 0 {
-        println!("{deleted}개를 지웠습니다 ({})", disk::human(freed));
+        println!("{deleted}개를 지웠습니다 ({})", size::human(freed));
     }
     if failed {
         ExitCode::FAILURE
