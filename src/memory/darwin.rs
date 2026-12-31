@@ -87,6 +87,10 @@ fn sysctl<T: SysctlValue>(name: &CStr) -> io::Result<T> {
     Ok(unsafe { value.assume_init() })
 }
 
+#[allow(
+    clippy::redundant_closure,
+    reason = "Rust 1.100 does not accept an extern \"C\" fn as FnOnce()"
+)]
 fn vm_statistics() -> io::Result<libc::vm_statistics64> {
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     let host = *HOST.get_or_init(|| mach_host_self());
